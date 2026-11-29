@@ -50,6 +50,13 @@ export interface ScanSplit {
    */
   formWords?: { pieces: ScanPiece[]; background: Buffer };
   /**
+   * 表单页线框里的竖线（页面坐标，pt）：格与格的分界。调用方按它把一行文字分到各个格里：同一格里拉得很开的词仍是一句话
+   * （OCR 文字层把 "(Mitsubishi   Heavy   Industries" 排得很开），不同格的字各自成框（2026-11-29 WO2017038541A1 检索报告）
+   */
+  formRules?: Array<{ x: number; y0: number; y1: number }>;
+  /** 表单页留在格线图里的字形块（复选框、类别栏的 "A"、没能取出的符号）：文字框不能并过、伸过它们 */
+  formMarks?: Array<{ x0: number; y0: number; x1: number; y1: number }>;
+  /**
    * 没有文字层、看得出是文字的页（splitScan 的 opts.blocks）：文字按栏、按段分成的块，每块从位图上裁成一张图，留给调用方识别；
    * background 是抹掉这些字之后的整页位图（PNG，与原图同样大小）：附图、条码、表格线和附图框里的标注留着。
    * 块放进原位置的文本框，识别、翻译后文字落回原来的地方，图留在底图上（US20040163766A1，2026-11-27）
@@ -154,11 +161,13 @@ export function splitScan(gray: Gray, box: Box, texts: TextBox[], opts: { blocks
   type Kind = "glyph" | "graphic";
   const items: Array<Box & { kind: Kind; n: number; id: number }> = [];
   const rules: Box[] = [];
+  // 很小的点（句点、小数点、逗号的点）：本身不成块，表单页取词时接到紧挨着的词上（"2006.01" 的 "."）
+  const specks: Array<Box & { id: number }> = [];
   for (let ci = 0; ci < comps.length; ci++) {
     const cp = comps[ci];
     const b = { x0: box.x0 + cp.c0 * ux, y0: box.y0 + cp.r0 * uy, x1: box.x0 + (cp.c1 + 1) * ux, y1: box.y0 + (cp.r1 + 1) * uy };
     const cw = b.x1 - b.x0, ch = b.y1 - b.y0;
-    if (cw < 1.3 && ch < 1.3) continue; // 噪点
+    if (cw < 1.3 && ch < 1.3) { if (cp.n >= 2) specks.push({ ...b, id: ci + 1 }); continue; } // 噪点
     // 细长的线：粗细不到 2.5 pt，或不到长度的 1.2%（扫描略歪的长线会跨几行像素）
     const thin = Math.max(2.5, 0.012 * Math.max(cw, ch));
     if ((ch <= thin && cw >= 30) || (cw <= thin && ch >= 30)) { rules.push(b); continue; }
@@ -249,6 +258,46 @@ export function splitScan(gray: Gray, box: Box, texts: TextBox[], opts: { blocks
     }
     return line;
   };
+  /** 空心、近似方形的连通块（复选框 "□"、只剩两条边的复选框）：外接框中间一半的范围里没有它的墨迹 */
+  const hollowBox = (o: { x0: number; y0: number; x1: number; y1: number; id: number }): boolean => {
+    const ww = o.x1 - o.x0, hh2 = o.y1 - o.y0;
+    if (ww < 0.75 * hh2 || ww > 1.33 * hh2) return false;
+    const c0 = Math.floor((o.x0 + 0.25 * ww - box.x0) / ux), c1 = Math.ceil((o.x1 - 0.25 * ww - box.x0) / ux);
+    const r0 = Math.floor((o.y0 + 0.25 * hh2 - box.y0) / uy), r1 = Math.ceil((o.y1 - 0.25 * hh2 - box.y0) / uy);
+    for (let r = Math.max(0, r0); r < Math.min(gh, r1); r++) for (let c = Math.max(0, c0); c < Math.min(gw, c1); c++) if (label[r * gw + c] === o.id) return false;
+    return true;
+  };
+  /** 同一行里离这块最近的文字片段：那一行的基线、字号和相距多远；压在文字上的（重影）、同一行没有文字的返回 null */
+  const nearText = (b: Box): { line: NonNullable<ScanPiece["line"]>; gap: number } | null => {
+    const cy = (b.y0 + b.y1) / 2, bw2 = b.x1 - b.x0, bh2 = b.y1 - b.y0;
+    let best: { line: NonNullable<ScanPiece["line"]>; gap: number } | null = null;
+    for (const t of real) {
+      const th = t.y1 - t.y0;
+      if (cy < t.y0 - 0.15 * th || cy > t.y1 + 0.15 * th || bh2 > 1.8 * th || bw2 > 14 * t.size) continue;
+      const gap = Math.max(t.x0 - b.x1, b.x0 - t.x1);
+      if (gap < 0 && Math.min(t.x1, b.x1) - Math.max(t.x0, b.x0) > 0.5 * Math.min(bw2, t.x1 - t.x0)) return null;
+      if (!best || gap < best.gap) best = { line: { baseline: t.baseline, size: t.size }, gap: Math.max(0, gap) };
+    }
+    return best;
+  };
+  /**
+   * 紧跟在同一行一段文字右边、落在基线上的小字形（逗号、句点）：那一行的基线和字号；不是的返回 null。
+   * 文字层漏掉的句中、句末标点（"Industries▣"、"29▣"）留在格线图里时，同一格的字合成一个框、词距收紧以后，它就离开了
+   * 原来那个词，孤零零地留在格的右边；它又被当成留在图里的字形，前面的词在它那里被切成另一个框，日期 "2003. 08. 29" 断成
+   * 两个框分别翻译（2026-11-29 WO2017038541A1 检索报告）。引号、星号在行的上半部，字中间的点不挨着词尾，都不算
+   */
+  const afterText = (b: Box): NonNullable<ScanPiece["line"]> | null => {
+    const bh2 = b.y1 - b.y0, bw2 = b.x1 - b.x0;
+    for (const t of real) {
+      const size = t.size, base = t.baseline;
+      if (bh2 < 0.12 * size || bh2 > 0.6 * size || bw2 > 0.6 * size) continue;
+      if (b.y1 < base - 0.25 * size || b.y1 > base + 0.5 * size || b.y0 < base - 0.6 * size) continue;
+      const gap = b.x0 - t.x1;
+      if (gap < -0.1 * size || gap > 0.8 * size) continue;
+      return { baseline: base, size };
+    }
+    return null;
+  };
   /** 从位图上裁下一块：四周留 1 pt，不贴着笔画裁；行内的块按行高裁 */
   const cut = (b: Box, kind: ScanPiece["kind"], glyphs: number, line: ScanPiece["line"]): ScanPiece => {
     const x0 = Math.max(box.x0, b.x0 - (line ? 0.5 : 1)), x1 = Math.min(box.x1, b.x1 + (line ? 0.5 : 1));
@@ -288,20 +337,61 @@ export function splitScan(gray: Gray, box: Box, texts: TextBox[], opts: { blocks
     for (let i = 0; i < gl.length; i++) { const r = root(i); (words.get(r) ?? words.set(r, []).get(r)!).push(i); }
     const lifted = new Uint8Array(comps.length + 1);
     const out: ScanPiece[] = [];
+    const take: Array<{ b: Box; m: typeof gl; line: ScanPiece["line"] }> = [];
     for (const ids of words.values()) {
       const m = ids.map((i) => gl[i]);
       const b = { x0: Math.min(...m.map((o) => o.x0)), y0: Math.min(...m.map((o) => o.y0)), x1: Math.max(...m.map((o) => o.x1)), y1: Math.max(...m.map((o) => o.y1)) };
       const hh = b.y1 - b.y0, cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2;
-      // 格里的词：落在线框里（框外页顶、页底的公开号、页码是页面装饰，照旧留在图里）；至少两个字形、其中至少两个有词高的
-      // 一半上下（不是一串点、一条虚线），词高像一行字（4–24 pt）。单个的字形（类别栏的 "A"、复选框）留在格线图里：
-      // 它们多半不是要翻译的字，读错了反而会丢
+      // 格里的词：落在线框里（框外页顶、页底的公开号、页码是页面装饰，照旧留在图里）；词高像一行字（4–24 pt）
       if (!frames.some((p) => cx >= p.x0 && cx <= p.x1 && cy >= p.y0 && cy <= p.y1)) continue;
-      if (m.length < 2 || m.filter((o) => o.y1 - o.y0 >= 0.45 * hh).length < 2 || hh < 4 || hh > 24 || m.reduce((n, o) => n + o.n, 0) < 6) continue;
-      const line = lineOf(b);
-      if (line === null) continue;
+      if (hh > 24 || m.reduce((n, o) => n + o.n, 0) < 6) continue;
+      if (hh < 4) {
+        // 太小、不像一个字的：只有紧跟在一段文字后面、落在基线上的标点（逗号、句点）才取出来，见 afterText
+        const after = m.length <= 2 ? afterText(b) : null;
+        if (after) take.push({ b, m, line: after });
+        continue;
+      }
+      const tall = m.filter((o) => o.y1 - o.y0 >= 0.45 * hh).length;
+      if (m.length >= 2 && tall >= 2) {
+        // 至少两个字形、其中至少两个有词高的一半上下（不是一串点、一条虚线）
+        const line = lineOf(b);
+        if (line === null) continue;
+        take.push({ b, m, line });
+        continue;
+      }
+      // 只有一个字高的字形（"2016" 的 "6"、"1-17" 的 "1-"）：文字层漏掉了它，左右紧挨着同一行的文字（不超过 1.2 个字号）
+      // 才取出来。原来它留在格线图里：翻译后文字换了位置，它就成了压在译文上的 "6"，号码、日期也少了这个字
+      // （2026-11-29 WO2017038541A1 检索报告："G06T5/50" 的 6、"04.10.2016" 的 1）。
+      // 独占一格的单个字形（类别栏的 "A"、复选框）不挨着文字，照旧留在图里
+      const near = nearText(b);
+      if (!near || near.gap > 1.2 * near.line.size || hh < 0.4 * near.line.size || hh > 1.4 * near.line.size) continue;
+      // 空心的方框（复选框、复选框的一半）不是漏认的字：留在图里
+      if (m.length === 1 && hollowBox(m[0])) continue;
+      take.push({ b, m, line: near.line });
+    }
+    // 句点、小数点：挨着取出的词（同一行、横向相距不超过 2 pt、在词的下半部）就跟它一起取出
+    for (const sp of specks) {
+      const cy = (sp.y0 + sp.y1) / 2;
+      const host = take.find(({ b }) => cy >= b.y0 + 0.4 * (b.y1 - b.y0) && cy <= b.y1 + 1 && Math.max(b.x0 - sp.x1, sp.x0 - b.x1) <= 2);
+      if (!host) continue;
+      host.b = { x0: Math.min(host.b.x0, sp.x0), y0: host.b.y0, x1: Math.max(host.b.x1, sp.x1), y1: Math.max(host.b.y1, sp.y1) };
+      lifted[sp.id] = 1;
+    }
+    for (const { b, m, line } of take) {
       out.push(cut(b, "glyphs", m.length, line));
       for (const o of m) lifted[o.id] = 1;
     }
+    // 竖线：线框和页上其他的框（右上角的"国际申请号"小框）都算
+    split.formRules = formRules(data, w, h, box, pieces.filter((p) => p.kind === "graphic"));
+    const marks: Box[] = [];
+    for (const ids of words.values()) {
+      const m = ids.map((i) => gl[i]);
+      if (m.some((o) => lifted[o.id])) continue;
+      const b = { x0: Math.min(...m.map((o) => o.x0)), y0: Math.min(...m.map((o) => o.y0)), x1: Math.max(...m.map((o) => o.x1)), y1: Math.max(...m.map((o) => o.y1)) };
+      if (b.y1 - b.y0 < 2 || m.reduce((n, o) => n + o.n, 0) < 6) continue;
+      marks.push(b);
+    }
+    split.formMarks = marks;
     if (out.length) {
       // 抹掉取出来的词：只抹这些连通块自己的像素
       const cleared = Uint8Array.from(data);
@@ -318,6 +408,42 @@ export function splitScan(gray: Gray, box: Box, texts: TextBox[], opts: { blocks
     if (blocks) split.textBlocks = blocks;
   }
   return split;
+}
+
+/**
+ * 表单页线框里的竖线：逐列找连续的墨迹，长度不短于 14 pt（比一个字高得多，字的竖笔不算），相邻几列（线宽）并成一条。
+ * 只看线框（frames）范围内。返回页面坐标
+ */
+function formRules(data: ArrayLike<number>, w: number, h: number, box: Box, frames: Box[]): Array<{ x: number; y0: number; y1: number }> {
+  const bw = box.x1 - box.x0, bh = box.y1 - box.y0;
+  const px = (x: number) => Math.round(((x - box.x0) / bw) * w), py = (y: number) => Math.round(((y - box.y0) / bh) * h);
+  const minRun = Math.max(8, Math.round((14 / bh) * h));
+  const runs: Array<{ c: number; r0: number; r1: number }> = [];
+  for (const f of frames) {
+    const c0 = Math.max(0, px(f.x0) - 2), c1 = Math.min(w - 1, px(f.x1) + 2), r0 = Math.max(0, py(f.y0) - 2), r1 = Math.min(h - 1, py(f.y1) + 2);
+    for (let c = c0; c <= c1; c++) {
+      let start = -1, gapLeft = 0;
+      for (let r = r0; r <= r1 + 1; r++) {
+        const dark = r <= r1 && data[r * w + c] < 128;
+        if (dark) { if (start < 0) start = r; gapLeft = 2; continue; }
+        // 扫描的线偶尔断一两个像素：允许 2 像素的缺口
+        if (start >= 0 && gapLeft > 0 && r <= r1) { gapLeft--; continue; }
+        if (start >= 0) { if (r - start >= minRun) runs.push({ c, r0: start, r1: r - 1 }); start = -1; }
+      }
+    }
+  }
+  // 相邻列、纵向重叠的并成一条线
+  runs.sort((a, b) => a.c - b.c || a.r0 - b.r0);
+  const lines: Array<{ c0: number; c1: number; r0: number; r1: number }> = [];
+  for (const rn of runs) {
+    const l = lines.find((o) => rn.c - o.c1 <= 1 && rn.r0 <= o.r1 && rn.r1 >= o.r0);
+    if (l) { l.c1 = Math.max(l.c1, rn.c); l.r0 = Math.min(l.r0, rn.r0); l.r1 = Math.max(l.r1, rn.r1); }
+    else lines.push({ c0: rn.c, c1: rn.c, r0: rn.r0, r1: rn.r1 });
+  }
+  const maxW = Math.max(3, Math.round((3 / bw) * w));
+  return lines.filter((l) => l.c1 - l.c0 + 1 <= maxW).map((l) => ({
+    x: box.x0 + (((l.c0 + l.c1 + 1) / 2) / w) * bw, y0: box.y0 + (l.r0 / h) * bh, y1: box.y0 + ((l.r1 + 1) / h) * bh,
+  }));
 }
 
 /**

@@ -1144,6 +1144,8 @@ const lineEm = (l: Line) => Math.max(l.size, ...l.spans.filter((s) => !s.img && 
  * 表单里对齐的填写栏），仍是制表间距
  */
 const proseLines = new WeakSet<Line>();
+/** 表单页文本框里的行（lineBoxes）：框里只有普通空格，开头的编号、符号也不加制表符 */
+const formBoxLines = new WeakSet<Line>();
 
 function markProseLines(lines: Line[], r: Region, edges: number[], ctx?: Ctx): void {
   if (ctx?.mode !== "flow" || !lines.length) return;
@@ -1275,12 +1277,22 @@ function fitInline(img: ImageBox, l: Line, lineHeight: number, mode: LayoutMode)
 /** 换行、制表符等控制 run 的格式：不带行内图片 */
 const plainFmt = (f: Omit<Run, "text" | "tab">): Omit<Run, "text" | "tab"> => { const { img: _i, imgLower: _l, imgScale: _s, ...rest } = f; return rest; };
 
+/**
+ * 当前排的这一页的文字层是不是扫描件的识别结果（字画在扫描图上：WIPO 公开文本、带识别层的扫描件）。识别文字的字号按字种给
+ * （日文 8.4 pt、西文 6.5 pt），基线随字框上下抖动 0.5–1 pt：按原来的条件（比本行小、基线低 0.08 个字号），首页著录项目里
+ * 28 处被写成下标——INID 代码 "(51)""(22)"、日期 "2016年8月23日" 的数字、门牌号（2026-11-28 WO2017038541A1）
+ */
+let ocrLayer = false;
+
 function spanFormat(s: Span, lineSize: number, lineBaseline: number): Omit<Run, "text" | "tab"> {
   let vertAlign: Run["vertAlign"];
   let size = s.size;
   if (s.size < 0.85 * lineSize) {
-    if (s.baseline < lineBaseline - 0.12 * lineSize) vertAlign = "superscript";
-    else if (s.baseline > lineBaseline + 0.08 * lineSize) vertAlign = "subscript";
+    // 识别文字层：只有很短（不超过 3 个字）、比本行小得多（不到 0.75）、基线偏开四分之一个字号以上的才是上下标（脚注号、"10³"）
+    const shift = ocrLayer ? 0.25 : 0;
+    const ok = !ocrLayer || (s.text.replace(/\s/g, "").length <= 3 && s.size < 0.75 * lineSize);
+    if (ok && s.baseline < lineBaseline - Math.max(0.12, shift) * lineSize) vertAlign = "superscript";
+    else if (ok && s.baseline > lineBaseline + Math.max(0.08, shift) * lineSize) vertAlign = "subscript";
     if (vertAlign) size = Math.max(s.size / 0.66, s.size);
   }
   if (s.img) return { font: s.font, size: lineSize, bold: false, italic: false, color: s.color, img: s.img, imgLower: s.img.y1 - lineBaseline };
@@ -1473,7 +1485,9 @@ function buildPara(lines: Line[], r: Region, blockEdge: number, ctx: Ctx): Para 
   if (ctx.mode === "exact" && align === "left" && r.overhang && indRight === 0) indRight = -r.overhang;
   // 悬挂缩进的条款（"1.2⇥正文…"，续行与正文对齐）：编号后写制表符，由悬挂缩进的位置对齐，
   // 不另设制表位（另设制表位的段落跨页时不能与下一页的续段合并）；改写编号、正文后对齐也不会乱
-  const hangTab = (align === "left" || align === "both") && labelLead(first, 0.1 * size) && firstLine < -0.5 &&
+  // 表单页的文本框没有缩进和制表位（lineBoxes 清掉）：框里开头的 "[0011]"、"*" 不按悬挂编号加制表符，否则制表符跳到 Word
+  // 默认制表位（"[0011]⇥to [0025]"、"*⇥引用文献"，2026-11-29 WO2017038541A1 检索报告）
+  const hangTab = !formBoxLines.has(first) && (align === "left" || align === "both") && labelLead(first, 0.1 * size) && firstLine < -0.5 &&
     (Math.abs(first.spans[1].x0 - (r.x0 + indLeft)) <= 2 || (lines.length >= 2 && first.spans[0].x1 > r.x0 + indLeft - 1 && first.spans[1].x0 > r.x0 + indLeft));
 
   let labelTab = false;
@@ -1636,7 +1650,7 @@ function buildPara(lines: Line[], r: Region, blockEdge: number, ctx: Ctx): Para 
 const baselineOffset = (lineHeight: number, size: number) => lineHeight - 0.22 * size;
 
 /** 把一组行在给定区域里排成段落，并按实测位置计算段前距。返回段落与结束位置 */
-function layoutLines(lines: Line[], r: Region, cursor: number, ctx: Ctx, floats?: Map<Line, ImageBox[]>, boxes?: NonNullable<Para["textBoxes"]>): { paras: Para[]; cursor: number } {
+function layoutLines(lines: Line[], r: Region, cursor: number, ctx: Ctx, floats?: Map<Line, ImageBox[]>, boxes?: NonNullable<Para["textBoxes"]>, beside: ImageBox[] = []): { paras: Para[]; cursor: number } {
   const paras: Para[] = [];
   // 逐行一致模式：原文里处于同一高度、却没能成为同一行的两行（扫描件 OCR 识别出的徽标碎字、叠在正文行首的杂点
   // "："、并排的两个小块）。排进文字流只能一前一后，后一行连同下面的内容整块往下挤，压到底图里的横线、图上。
@@ -1663,28 +1677,125 @@ function layoutLines(lines: Line[], r: Region, cursor: number, ctx: Ctx, floats?
     p.spaceBefore = Math.max(0, top - cursor);
     // 旁边的浮动图片挂在这一段上：相对栏左边界、段落顶部定位
     for (const l of group) for (const img of floats?.get(l) ?? []) (p.floats ??= []).push({ img, dx: img.x0 - r.x0, dy: img.y0 - top });
+    // 原文里整段都在一张浮动图片的左边（右边）：右缩进（左缩进）到图片为止。四周型环绕只让文字避开图片，译文变长时
+    // 左边排不下的字跑到图片右边（首页 (43) 的"月 9 日"被挤到 WIPO 徽标右侧，2026-11-28 WO2017038541A1）。
+    // 旁边的行在 floatBeside 里已延长到栏边界（由环绕产生缩进），这里按原来的位置判断
+    const orig = group.map((l) => besideOrig.get(l) ?? l);
+    const gx0 = Math.min(...orig.map((l) => l.x0)), gx1 = Math.max(...orig.map((l) => l.x1));
+    const gt = Math.min(...orig.map((l) => l.top)), gb = Math.max(...orig.map((l) => l.bottom));
+    for (const f of new Set([...beside, ...group.flatMap((l) => floats?.get(l) ?? [])])) {
+      if (f.y0 >= gb - 1 || f.y1 <= gt + 1) continue;
+      // 只管整段都在图片旁边的段落（每一行都从图片下沿之上起排）；排到图片下面的段落照旧由环绕处理
+      if (orig.some((l) => l.top >= f.y1 - 1)) continue;
+      if (gx1 <= f.x0 + 1 && f.x0 < r.x1) p.indRight = Math.max(p.indRight, r.x1 - f.x0 + (f.wrap?.l ?? 2));
+      else if (gx0 >= f.x1 - 1 && f.x1 > r.x0) {
+        const start = p.indLeft + Math.min(0, p.firstLine);
+        const want = f.x1 + (f.wrap?.r ?? 2) - r.x0;
+        if (want > start) p.indLeft += want - start;
+      }
+    }
     paras.push(p);
     cursor = Math.max(cursor, top) + p.lineHeight * group.length;
   }
   return { paras, cursor };
 }
 
+/** floatBeside 改写过的行（延长到栏边界，由环绕产生缩进）→ 原来的行 */
+const besideOrig = new WeakMap<Line, Line>();
+
 /** 一行的可见字符数 */
 const lineChars = (l: Line) => l.spans.reduce((n, sp) => n + (sp.img ? 1 : sp.text.replace(/\s/g, "").length), 0);
 /** 两行在原文里处于同一高度（纵向重叠超过较矮一行的一半） */
 const sameRow = (a: Line, b: Line) => Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) >= 0.5 * Math.min(a.bottom - a.top, b.bottom - b.top);
 
-/** 一行文字 → 按页面坐标定位的文本框（按大间距切开，每一段一个） */
-function lineBoxes(l: Line, ctx: Ctx): NonNullable<Para["textBoxes"]> {
-  const groups: Span[][] = [];
-  for (const sp of l.spans) {
-    const g = groups[groups.length - 1];
-    if (g && sp.x0 - g[g.length - 1].x1 < 3 * l.size) g.push(sp);
-    else groups.push([sp]);
+/**
+ * 表单页（检索报告）一行文字切成几个文本框：只在格与格之间切——两段文字之间有线框的竖线、这道空隙与上下几行的空隙对齐（成列的
+ * 资料"Jitsuyo Shinan Koho ⇥ 1922-1996"），或者它比这一行其他的大空隙宽得多（同一行左右两个栏目）。其余的空隙是 OCR 文字层
+ * 把同一句话排开了（"(Mit subi shi   Heavy   I ndus trie s"），整句放进一个框、词间写普通空格。
+ * 原来按 3 个字宽切框、框里的空隙写成制表符：一句话被切成三四个框分别翻译（"（三菱重工" | "业株式会" | "社）"），
+ * 框里没有制表位的制表符跳到 Word 默认制表位，译文中间留着大空白，显示编辑标记时满是箭头（2026-11-29 WO2017038541A1）
+ */
+type FormSplit = {
+  rules: Array<{ x: number; y0: number; y1: number }>;
+  /** 留在格线图里、没取出来的字形块（复选框、类别栏的 "A"）：文字不能并过它们 */
+  marks: Array<{ x0: number; y0: number; x1: number; y1: number }>;
+  aligned: (l: Line, gap: { x0: number; x1: number }) => boolean;
+  /** 页面右边界（框最多伸到这里） */
+  right: number;
+};
+
+function formCuts(l: Line, form: FormSplit): Set<number> {
+  const cuts = new Set<number>();
+  const wideMin = Math.max(1.2 * l.size, 12);
+  const gaps = l.spans.slice(1).map((sp, k) => ({ k: k + 1, x0: l.spans[k].x1, x1: sp.x0 })).filter((g) => g.x1 - g.x0 > wideMin);
+  const mid = (l.top + l.bottom) / 2;
+  const all = l.spans.slice(1).map((sp, k) => sp.x0 - l.spans[k].x1).filter((d) => d > 0).sort((a, b) => a - b);
+  const med = all.length ? all[Math.floor(all.length / 2)] : 0;
+  // 留在图里的字形（复选框 "[ ]" 的一半是识别出的 "["，一半留在图里）：空隙里有它，或者挨着它（2 pt 内）的字，都在这里切开，
+  // 挨着它的字独自成框、留在原处；否则 "See patent family annex." 并进前面的框往左移，图里的 "┐" 压在 "family" 上
+  const rowMarks = form.marks.filter((m) => m.y0 < l.bottom && m.y1 > l.top);
+  const touches = (sp: Span) => rowMarks.some((m) => m.x0 < sp.x1 + 2 && m.x1 > sp.x0 - 2);
+  l.spans.forEach((sp, k) => {
+    if (k === 0) return;
+    const a = l.spans[k - 1];
+    if (touches(a) || touches(sp) || rowMarks.some((m) => m.x0 < sp.x0 - 0.5 && m.x1 > a.x1 + 0.5)) cuts.add(k);
+  });
+  for (const g of gaps) {
+    const w = g.x1 - g.x0;
+    // 格线：两段文字之间有竖线
+    const ruled = form.rules.some((r) => r.x > g.x0 - 1 && r.x < g.x1 + 1 && r.y0 <= mid && r.y1 >= mid);
+    // 没测到竖线的格（单独的小框）、同一格里左右两项（"□ C欄の続きにも…" 与 "「 パテントファミリーに関する別紙…"）：
+    // 空隙宽过 15 个字，或者宽过 10 个字、又是这一行一般词距的 4 倍以上
+    const far = w >= 15 * l.size || (w >= 10 * l.size && w >= 4 * med);
+    // 成列的资料：与上下几行的空隙对齐，并且比这一行一般的词距宽得多（成列排开的同一句话，词距都差不多），或者本身就很宽（6 个字以上）
+    const column = form.aligned(l, g) && w >= 4 * l.size && (w >= 1.5 * med || w >= 6 * l.size);
+    if (ruled || far || column) cuts.add(g.k);
   }
-  return groups.map((g) => {
+  return cuts;
+}
+
+/** 表单页各行的大空隙：与上下 3 行内另一行的大空隙对齐（同一处起、同一处止）的是栏与栏之间的空隙 */
+function formAligned(lines: Line[]): FormSplit["aligned"] {
+  const sorted = [...lines].sort((a, b) => a.baseline - b.baseline);
+  const wide = new Map<Line, Array<{ x0: number; x1: number }>>();
+  for (const l of sorted) {
+    const min = Math.max(1.2 * l.size, 12);
+    wide.set(l, l.spans.slice(1).map((sp, k) => ({ x0: l.spans[k].x1, x1: sp.x0 })).filter((g) => g.x1 - g.x0 > min));
+  }
+  return (l, g) => {
+    const i = sorted.indexOf(l);
+    if (i < 0) return false;
+    for (let j = Math.max(0, i - 3); j <= Math.min(sorted.length - 1, i + 3); j++) {
+      if (j === i) continue;
+      if ((wide.get(sorted[j]) ?? []).some((h) => Math.min(g.x1, h.x1) > Math.max(g.x0, h.x0) && (Math.abs(g.x1 - h.x1) <= 2 || Math.abs(g.x0 - h.x0) <= 2))) return true;
+    }
+    return false;
+  };
+}
+
+/** 一行文字 → 按页面坐标定位的文本框（按大间距切开，每一段一个；表单页按格切，见 formCuts） */
+function lineBoxes(l: Line, ctx: Ctx, form?: FormSplit): NonNullable<Para["textBoxes"]> {
+  const groups: Span[][] = [];
+  const cuts = form ? formCuts(l, form) : undefined;
+  l.spans.forEach((sp, k) => {
+    const g = groups[groups.length - 1];
+    if (g && (cuts ? !cuts.has(k) : sp.x0 - g[g.length - 1].x1 < 3 * l.size)) g.push(sp);
+    else groups.push([sp]);
+  });
+  return groups.map((g, gi) => {
     const gl = finishLine(g);
-    const w = gl.x1 - gl.x0 + 6;
+    // 表单页的框里不写制表符：词间的空隙都是普通空格（框按原位置放，框里的字靠左排）
+    if (form) { proseLines.add(gl); formBoxLines.add(gl); }
+    let w = gl.x1 - gl.x0 + 6;
+    if (form) {
+      // 框宽到这一格的右边为止（下一个框、竖线、留在图里的字形），不贴着原文的字宽：字体换了、译文长了都不折行、不被裁掉
+      // （原来 "JP 2014-239384" 的框只有原文那么宽，LibreOffice 在 "-" 后折行，"239384" 被框高裁掉）
+      const mid = (l.top + l.bottom) / 2;
+      const stops = [form.right, ...(groups[gi + 1] ? [groups[gi + 1][0].x0] : []),
+        ...form.rules.filter((r) => r.x > gl.x1 - 0.5 && r.y0 <= mid && r.y1 >= mid).map((r) => r.x),
+        ...form.marks.filter((m) => m.x0 > gl.x1 - 0.5 && m.y0 < l.bottom && m.y1 > l.top).map((m) => m.x0)];
+      w = Math.max(w, Math.min(...stops) - 1.5 - gl.x0);
+    }
     const p = buildPara([gl], { x0: gl.x0, x1: gl.x0 + w }, gl.x0 + w, ctx);
     p.align = "left"; p.indLeft = 0; p.indRight = 0; p.firstLine = 0; p.tabs = [];
     // 行高按最大的字号：混排的大字（叠在 "input image" 后面的 9 pt "："）超过固定行高时 Word 改用"最小值"行距，文字下沉
@@ -2627,6 +2738,8 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
 
     const lines = pageLines[pi];
     const gutter = gutters[pi];
+    // 文字层是扫描件的识别结果（字画在扫描图上）：字号、基线逐字抖动，上下标另按更严的条件判断（spanFormat）
+    ocrLayer = !!pg.scan;
     // 正文的上下界：之外（页眉页脚区域）的图形、图片属于页面装饰，以页面绝对坐标定位
     const inMarginZone = (y0: number, y1: number) => y1 <= bodyTop + 1 || y0 >= bodyBottom - 1;
 
@@ -2698,8 +2811,12 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
       for (const l of floating[pi]) anchor.textBoxes!.push(...lineBoxes(l, ctx));
     }
     ctx.boxes = flow ? undefined : anchor.textBoxes;
-    // 表单页：每行文字一个按原位置定位的文本框，压在垫底的格线图上
-    for (const l of pre[pi].formLines ?? []) anchor.textBoxes!.push(...lineBoxes(l, ctx));
+    // 表单页：每行文字按格切成按原位置定位的文本框，压在垫底的格线图上
+    const formLines = pre[pi].formLines ?? [];
+    const formSplit: FormSplit | undefined = formLines.length
+      ? { rules: pg.scan?.formRules ?? [], marks: pg.scan?.formMarks ?? [], aligned: formAligned(formLines), right: pg.width - 18 }
+      : undefined;
+    for (const l of formLines) anchor.textBoxes!.push(...lineBoxes(l, ctx, formSplit));
     // 没有文字层的文字页：每块文字一个按原位置定位的文本框，压在抹掉了字的底图上
     for (const tb of pre[pi].scanBlocks ?? []) anchor.textBoxes!.push(tb);
 
@@ -2817,7 +2934,9 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
       };
       for (const it of besideLines) {
         if (!floatedLines.has(it)) floatedLines.set(it, { line: it.line, reg });
+        const orig = besideOrig.get(it.line) ?? it.line;
         it.line = it.line.x0 >= img.x1 - 6 ? { ...it.line, x0: reg.x0 } : { ...it.line, x1: reg.x1 };
+        besideOrig.set(it.line, orig);
       }
       floatedImgs.push(img);
       items.push({ kind: "float", img, side, top: img.y0 - 0.01 });
@@ -2906,7 +3025,9 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
       const c = (o.x0 + o.x1) / 2, w = o.x1 - o.x0;
       if (Math.abs(c - (a + b) / 2) <= 3 && o.x0 - a > 4 && b - o.x1 > 4) {
         const rc = (reg.x0 + reg.x1) / 2;
+        const orig = besideOrig.get(it.line) ?? o;
         it.line = { ...it.line, x0: rc - w / 2, x1: rc + w / 2 };
+        besideOrig.set(it.line, orig);
       }
     }
     const groups: ImageBox[][] = [];
@@ -3025,7 +3146,14 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
         blocks.push(...out.blocks);
         cursor = out.cursor;
       } else {
-        const g = gutter!;
+        let g = gutter!;
+        // 右栏的左边界不能在右栏文字的右边：右栏的条目编号（著录项目 "(74)""(81)""(84)"）比正文靠左，栏间距按正文的起点
+        // 估出来时编号落在栏外，成了负的首行缩进。LibreOffice 照样画在栏间距里，Word / WPS 在栏边界把它截掉，只剩半个编号
+        // （2026-11-29 WO2017038541A1 首页）。右栏从这一带右栏内容最靠左的地方起，栏间距相应变窄（不小于 2 pt）
+        // 只看以编号起头的文字行（编号悬在正文左边、成了负的首行缩进；图片、表格伸进栏间距 Word 照样显示），伸出 3 pt 以上才改。
+        // 一般的分栏正文不动：右栏整体右移会让跨栏接续的段落接不上
+        const rLeft = Math.min(...band.items.filter((i) => i.side === "R" && i.kind === "line" && labelHead(i.line)).map((i) => (i.kind === "line" ? i.line.x0 : Infinity)));
+        if (Number.isFinite(rLeft) && rLeft < g.g1 - 3 && rLeft > g.g0 + 2) g = { ...g, g1: rLeft };
         const lw = g.g0 - left + 0.3, rw = right - g.g1 + 0.3;
         if (flow) {
           // 两栏共同的上方空白放在分节之前（单栏节里的空段），左右两栏的顶部对齐
@@ -3451,16 +3579,18 @@ function layoutItems(items: Array<PageItem & { top: number }>, r: Region, cursor
   let pending: Line[] = [];
   const floats = new Map<Line, ImageBox[]>();
   let waiting: ImageBox[] = [];
+  // 本区域里已经放下的浮动图片：旁边的段落按它们定左右缩进（layoutLines）
+  const beside: ImageBox[] = [];
   const flush = () => {
     if (!pending.length) return;
-    const out = layoutLines(pending, r, cursor, ctx, floats, ctx.boxes);
+    const out = layoutLines(pending, r, cursor, ctx, floats, ctx.boxes, beside);
     blocks.push(...out.paras);
     cursor = out.cursor;
     pending = [];
   };
   for (const it of items) {
     if (it.kind === "line") {
-      if (waiting.length) { floats.set(it.line, waiting); waiting = []; }
+      if (waiting.length) { floats.set(it.line, waiting); beside.push(...waiting); waiting = []; }
       pending.push(it.line);
     } else if (it.kind === "float") waiting.push(it.img);
     else if (it.kind === "image") {

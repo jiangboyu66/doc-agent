@@ -1943,6 +1943,87 @@ await test("扫描件首页的识别文字按词摆放（scan-front-words.pdf）
   // 真正的对齐字段：IPC 两列、申请号靠右，仍用制表位
   assert(/\(2006\.01\)⇥H04N/.test(paras[find("H04N 5/232")] ?? ""), "IPC 两列之间应是制表符");
   assert(/Number:⇥PCT\/ZZ2099\/000001$/.test(paras[find("(21)")] ?? ""), "申请号前应是制表符");
+  // 识别文字的编号比同一行的标题小、基线低 0.7pt：不是下标（2026-11-28 WO2017038541A1 首页 28 处下标）
+  assert(!xml.includes('w:vertAlign w:val="subscript"'), "识别文字层的编号不应写成下标");
+  // 右栏 (74)(81) 的编号比正文靠左：栏的左边界包住编号，首行缩进不为负（负值在 Word / WPS 里被栏边界截掉）
+  for (const head of ["(74)", "(81)"]) {
+    const p = (xml.match(/<w:p[ >][\s\S]*?<\/w:p>/g) ?? []).find((x) => x.replace(/<[^>]+>/g, "").startsWith(head)) ?? "";
+    const left = Number(/<w:ind [^>]*w:left="(-?\d+)"/.exec(p)?.[1] ?? 0), hang = Number(/w:hanging="(\d+)"/.exec(p)?.[1] ?? 0);
+    assert(p && left - hang >= 0, `${head} 的首行不应伸出栏外：left=${left} hanging=${hang}`);
+  }
+});
+
+await test("扫描表单（scan-form.pdf，WIPO 检索报告的做法）：文字层漏掉的单个数字取出放回原句；同一格里排开的词一个框、词间普通空格，格与格之间（竖线、留在图里的复选框、成列的资料）才分框；类别字母、复选框留在格线图里", async () => {
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
+  const pdf = await fixture("scan-form.pdf");
+  const [pg] = await extractPdf(pdf, { scanBlocks: true });
+  const words = pg.scan?.formWords?.pieces ?? [];
+  // 日期里只在图里的 "6" "4" "6"：取出来、带上这一行的基线
+  const inDate = words.filter((w) => w.y0 > 260 && w.y1 < 280 && w.x0 < 300);
+  eq(inDate.length, 3, `日期行取出 3 个漏认的数字：${JSON.stringify(words.map((w) => [Math.round(w.x0), Math.round(w.y0)]))}`);
+  assert(inDate.every((w) => w.line && Math.abs(w.line.baseline - 274) < 1.5), "取出的数字带着这一行的基线");
+  // 类别栏的 "A"（不挨着文字）、两个复选框（空心方框）留在格线图里
+  assert(!words.some((w) => w.x0 > 480 && w.y0 > 260 && w.y1 < 280), "类别栏的 A 不取出");
+  assert(!words.some((w) => w.y0 > 400 && w.y1 < 416), `复选框不取出：${JSON.stringify(words.map((w) => [Math.round(w.x0), Math.round(w.y0)]))}`);
+  assert((pg.scan?.formRules ?? []).some((r) => Math.abs(r.x - 380) < 2) && (pg.scan?.formRules ?? []).some((r) => Math.abs(r.x - 450) < 2), "测出格与格之间的竖线");
+
+  const { data, report } = await pdfToDocx(pdf, { mode: "flow", scanBlocks: true });
+  eq(report.textCoverage, 1, "文字完整性");
+  const xml = new ZipPackage(data).readText("word/document.xml");
+  // 每个文本框：位置（pt）、框宽与文字
+  const boxes = [...xml.matchAll(/<wp:anchor (?:(?!<wp:anchor )[\s\S])*?<wp:positionH relativeFrom="page"><wp:posOffset>(-?\d+)<\/wp:posOffset>(?:(?!<wp:anchor )[\s\S])*?<wp:positionV relativeFrom="page"><wp:posOffset>(-?\d+)<\/wp:posOffset>(?:(?!<wp:anchor )[\s\S])*?<wp:extent cx="(\d+)"(?:(?!<wp:anchor )[\s\S])*?<w:txbxContent>([\s\S]*?)<\/w:txbxContent>/g)]
+    .map((m) => ({ x: +m[1] / 12700, y: +m[2] / 12700, w: +m[3] / 12700, inner: m[4], text: m[4].replace(/<w:tab\/>/g, "⇥").replace(/<[^>]+>/g, "") }));
+  assert(boxes.length > 0, "表单页的文字在文本框里");
+  assert(!boxes.some((b) => b.inner.includes("<w:tab/>")), `框里不应有制表符：${boxes.filter((b) => b.inner.includes("<w:tab/>")).map((b) => b.text).join(" | ")}`);
+  const find = (t: string) => boxes.filter((b) => b.text.includes(t));
+  // 同一格里被排开的一句话：一个框
+  eq(find("Mit").length, 1, "引用文献一行一个框");
+  assert(/^JP 2003-244728 A \(Mit subi shi Heavy Industries, Ltd\.\),$/.test(find("Mit")[0]?.text ?? ""), `引用文献一行，词间普通空格：${find("Mit")[0]?.text}`);
+  // 竖线两侧：两个框
+  assert(find("INTERNATIONAL")[0] && find("International application")[0] && find("INTERNATIONAL")[0] !== find("International application")[0], "标题和国际申请号在竖线两侧，各自一个框");
+  assert(find("1-17")[0] && !find("1-17")[0].text.includes("Mit"), "相关的权利要求另成一框");
+  // 复选框后面的文字留在原位
+  const annex = find("See patent family annex.")[0];
+  assert(annex && Math.abs(annex.x - 318) < 1.5 && !annex.text.includes("Further"), `复选框后的文字不并进前一个框、不移位：${JSON.stringify(annex)}`);
+  // 日期一个框，里面是三个 pdf2word-glyph 小图
+  const date = find("Date of mailing")[0];
+  eq((date?.inner.match(/name="pdf2word-glyph/g) ?? []).length, 3, "日期框里放回 3 个漏认的数字");
+  // 只在图里的逗号：取出来放在它跟着的词后面，同一格的字仍是一个框（日期不断开）
+  const yahoo = find("Yahoo");
+  eq(yahoo.length, 1, "引用文献一行一个框");
+  eq((yahoo[0]?.inner.match(/name="pdf2word-glyph/g) ?? []).length, 1, `"Corp.)" 后面的逗号取出放回：${yahoo[0]?.text}`);
+  assert(/Corp\.\)$/.test(yahoo[0]?.text ?? ""), `逗号是框里最后一样东西：${yahoo[0]?.text}`);
+  const dated = find("2003.");
+  eq(dated.length, 1, `日期不断成两个框：${boxes.filter((b) => /2003|08\.|29/.test(b.text)).map((b) => b.text).join(" | ")}`);
+  assert(/2003\. 08\. 29$/.test(dated[0].text) && (dated[0].inner.match(/name="pdf2word-glyph/g) ?? []).length === 1, `"29" 后面的逗号取出放回：${dated[0].text}`);
+  assert(words.filter((w) => w.y0 > 320 && w.y1 < 356).length === 2, `两个逗号取出：${JSON.stringify(words.map((w) => [Math.round(w.x0), Math.round(w.y0)]))}`);
+  // 以 "[0011]"、"*" 开头的框：不按悬挂编号加制表符
+  const para11 = find("[0011]").filter((b) => !b.text.includes("2003"))[0];
+  assert(/^\[0011\] to \[0025\]$/.test(para11?.text ?? ""), `"[0011]" 后面是普通空格：${para11?.text}`);
+  assert(/^\* Special categories/.test(find("Special categories")[0]?.text ?? ""), `"*" 后面是普通空格：${find("Special categories")[0]?.text}`);
+  // 成列的资料：每行按列分框
+  eq(find("1922-1996").length, 1, "第一列年份单独一框");
+  assert(!find("1922-1996")[0].text.includes("Jitsuyo"), `成列的资料按列分框：${find("1922-1996")[0].text}`);
+  // 框宽伸到这一格的右边（下一个框或竖线），不贴着原文的字宽：换字体、译文变长也不折行
+  const head = find("INTERNATIONAL")[0];
+  assert(head.x + head.w > 370 && head.x + head.w < 381, `标题框伸到竖线为止：${head.x + head.w}`);
+});
+
+await test("浮动图片的段落相对位置从段落顶部（含段前距）量起", async () => {
+  const { writeDocx } = await import("../src/services/pdfConvert/docxWriter.js");
+  const { encodePng } = await import("../src/services/pdfConvert/extract.js");
+  const png = encodePng(2, 2, new Uint8Array(4), 1);
+  const img: any = { x0: 300, y0: 100, x1: 340, y1: 150, png, pxW: 2, pxH: 2 };
+  const para: any = { kind: "p", runs: [{ text: "beside the picture", font: "Arial", size: 10, bold: false, italic: false, color: "000000" }], align: "left", indLeft: 0, indRight: 0, firstLine: 0, spaceBefore: 12, lineHeight: 12, tabs: [], size: 10, floats: [{ img, dx: 230, dy: -5 }] };
+  const model: any = {
+    pageW: 595, pageH: 842, margins: { top: 72, bottom: 72, left: 70, right: 70 }, blocks: [para], finalSection: { cols: 1, colWidths: [455], colGap: 0 },
+    bodyFont: "Arial", bodySize: 10, stats: { pages: 1, paragraphs: 1, tables: 0, images: 1, vectorShapes: 0, rotatedText: 0, columnPages: 0, figures: 0, equations: 0 }, rasterText: "", mode: "flow",
+  };
+  const xml = new ZipPackage(writeDocx(model, "t")).readText("word/document.xml");
+  const v = Number(/<wp:positionV relativeFrom="paragraph"><wp:posOffset>(-?\d+)</.exec(xml)?.[1]);
+  eq(v, Math.round(7 * 12700), "段前距 12、图片比第一行高 5：从段落顶部量是 7 pt");
+  assert(xml.includes('<wp:wrapSquare wrapText="bothSides"/>'), "四周型环绕");
 });
 
 await test("没有文字层的扫描专利（scan-turned.pdf，US20040163766A1 的 incoPat 文本）：转 90° 放的附图页转正、整页保留；页面框与扫描图横竖互换的页按扫描图的大小和方向转；文字页（scanBlocks）按栏、按段分成原位文本框——块图只有本块的字、底图抹掉这些字、附图留在底图上，两者拼回去就是原扫描图", async () => {

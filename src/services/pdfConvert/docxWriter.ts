@@ -180,12 +180,15 @@ class Writer {
   }
 
   /** 随段落浮动、四周型文字环绕的图片：相对栏左边界 / 段落顶部定位 */
-  private floatImage(f: NonNullable<Para["floats"]>[number]): string {
+  private floatImage(f: NonNullable<Para["floats"]>[number], spaceBefore = 0): string {
     const { id, cx, cy, xml } = this.picture(f.img);
+    // f.dy 从段落第一行的顶部量起；Word 和 LibreOffice 的"相对于段落"都从段落顶部（含段前距）量起：加上段前距。
+    // 否则图片比原位置高出段前距那么多（首页 WIPO 徽标高出 7 pt，压到上面的 "(12)" 行，2026-11-29 WO2017038541A1）
+    const dy = f.dy + spaceBefore;
     return (
       `<w:r><w:drawing><wp:anchor distT="0" distB="${emu(f.img.wrap?.b ?? 2)}" distL="${emu(f.img.wrap?.l ?? 2)}" distR="${emu(f.img.wrap?.r ?? 2)}" simplePos="0" relativeHeight="${251658240 + id}" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="0">` +
       `<wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>${emu(f.dx)}</wp:posOffset></wp:positionH>` +
-      `<wp:positionV relativeFrom="paragraph"><wp:posOffset>${emu(f.dy)}</wp:posOffset></wp:positionV>` +
+      `<wp:positionV relativeFrom="paragraph"><wp:posOffset>${emu(dy)}</wp:posOffset></wp:positionV>` +
       `<wp:extent cx="${cx}" cy="${cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapSquare wrapText="bothSides"/>` +
       `${xml}</wp:anchor></w:drawing></w:r>`
     );
@@ -295,7 +298,7 @@ class Writer {
     if (p.columnBreakBefore) body.push('<w:r><w:br w:type="column"/></w:r>');
     if (p.pageMark) body.push("<w:r><w:lastRenderedPageBreak/></w:r>");
     for (const img of p.images ?? []) if (img.png.length) body.push(this.image(img, !!img.behind));
-    for (const f of p.floats ?? []) if (f.img.png.length) body.push(this.floatImage(f));
+    for (const f of p.floats ?? []) if (f.img.png.length) body.push(this.floatImage(f, p.spaceBefore));
     for (const f of p.hfImages ?? []) if (f.img.png.length) body.push(this.hfImage(f));
     for (const img of p.inlineImages ?? []) {
       if (!img.png.length) continue;
