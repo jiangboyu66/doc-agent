@@ -1953,7 +1953,7 @@ await test("扫描件首页的识别文字按词摆放（scan-front-words.pdf）
   }
 });
 
-await test("扫描表单（scan-form.pdf，WIPO 检索报告的做法）：文字层漏掉的单个数字取出放回原句；同一格里排开的词一个框、词间普通空格，格与格之间（竖线、留在图里的复选框、成列的资料）才分框；类别字母、复选框留在格线图里", async () => {
+await test("扫描表单（scan-form.pdf，WIPO 检索报告的做法）：文字层漏掉的单个数字取出放回原句；同一格里排开的词一个框、词间普通空格，格与格之间（竖线、留在图里的复选框、成列的资料、栏间的空白）才分框，成列的证据只在同一格里找；类别字母、复选框留在格线图里", async () => {
   const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
   const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
   const pdf = await fixture("scan-form.pdf");
@@ -1967,6 +1967,9 @@ await test("扫描表单（scan-form.pdf，WIPO 检索报告的做法）：文�
   assert(!words.some((w) => w.x0 > 480 && w.y0 > 260 && w.y1 < 280), "类别栏的 A 不取出");
   assert(!words.some((w) => w.y0 > 400 && w.y1 < 416), `复选框不取出：${JSON.stringify(words.map((w) => [Math.round(w.x0), Math.round(w.y0)]))}`);
   assert((pg.scan?.formRules ?? []).some((r) => Math.abs(r.x - 380) < 2) && (pg.scan?.formRules ?? []).some((r) => Math.abs(r.x - 450) < 2), "测出格与格之间的竖线");
+  const hrules = pg.scan?.formHRules ?? [];
+  assert([110, 430, 500, 560, 620].every((y) => hrules.some((r) => Math.abs(r.y - y) < 2 && r.x0 < 60 && r.x1 > 540)), `测出格与格之间的横线：${JSON.stringify(hrules.map((r) => [Math.round(r.y), Math.round(r.x0), Math.round(r.x1)]))}`);
+  assert(!hrules.some((r) => r.y > 440 && r.y < 490), `成列资料那一格里没有横线（字的横笔、下划线不算）：${JSON.stringify(hrules.map((r) => Math.round(r.y)))}`);
 
   const { data, report } = await pdfToDocx(pdf, { mode: "flow", scanBlocks: true });
   eq(report.textCoverage, 1, "文字完整性");
@@ -2002,9 +2005,26 @@ await test("扫描表单（scan-form.pdf，WIPO 检索报告的做法）：文�
   const para11 = find("[0011]").filter((b) => !b.text.includes("2003"))[0];
   assert(/^\[0011\] to \[0025\]$/.test(para11?.text ?? ""), `"[0011]" 后面是普通空格：${para11?.text}`);
   assert(/^\* Special categories/.test(find("Special categories")[0]?.text ?? ""), `"*" 后面是普通空格：${find("Special categories")[0]?.text}`);
-  // 成列的资料：每行按列分框
+  // 成列的资料：每行按列分框。JPO 把词排得很开，列间距只比一般词距宽三四成：两行年份后的空隙两边都对齐（同起同止），
+  // 第二行 "Koho" 与年份之间的空隙与第一行的列间距同一处止，都切开；右边两列之间只有 23 pt（和词距差不多），两行都不切
   eq(find("1922-1996").length, 1, "第一列年份单独一框");
   assert(!find("1922-1996")[0].text.includes("Jitsuyo"), `成列的资料按列分框：${find("1922-1996")[0].text}`);
+  const dataRows = boxes.filter((b) => b.y > 445 && b.y < 470).sort((a, b) => a.y - b.y || a.x - b.x).map((b) => b.text);
+  eq(dataRows.join(" | "), "Jitsuyo Shinan Koho | 1922-1996 | Jitsuyo Shinan Toroku Koho 1996-2016 | Kokai Jitsuyo Shinan Koho | 1971-2016 | Toroku Jitsuyo Shinan Koho 1994-2016", "两行资料各分三框，位置对齐");
+  assert(boxes.filter((b) => /^(Jitsuyo Shinan Toroku|Toroku Jitsuyo)/.test(b.text)).every((b) => Math.abs(b.x - 299.25) < 1), "右边一列的框在原位");
+  // 日期格：下一格（隔着横线）"Japan Patent Office" 的词距右端正好在 "2016" 的起点，不作成列的证据，日期一个框
+  const done = boxes.filter((b) => /September|\.09\.1/.test(b.text));
+  eq(done.length, 1, `完成日期一个框：${done.map((b) => b.text).join(" | ")}`);
+  assert(/^2 7 September 2 0 1/.test(done[0].text), `日期从 "2 7 September" 接到年份：${done[0].text}`);
+  eq((done[0].inner.match(/name="pdf2word-glyph/g) ?? []).length, 2, "日期框里放回 2 个漏认的 6");
+  eq(find("Office").map((b) => b.text).join(" | "), "Japan Patent Office", "地址格里排开的一句话一个框");
+  // 两栏的类别说明：左栏排到栏边的三行（与右栏的条目只隔 14 pt），按上下几行都空着的栏间空白切开；右栏的框在原位
+  const plain = (t: string) => t.replace(/&quot;/g, '"').replace(/&amp;/g, "&");
+  for (const [l, r] of [["of the art which", '"T" later document'], ["publication date of", '"Y" document'], ["international filing", '"&" document member']]) {
+    const lb = boxes.find((b) => plain(b.text).endsWith(l)), rb = boxes.find((b) => plain(b.text).startsWith(r));
+    assert(lb && rb && lb !== rb && Math.abs(rb.x - 308) < 1, `左右两栏的说明各自一框：${lb?.text} | ${rb?.text}`);
+  }
+  eq(boxes.filter((b) => b.y > 625 && b.y < 740).length, 18, `类别说明 9 行，每行左右两框（左栏两端排开的一行不拆）：${boxes.filter((b) => b.y > 625 && b.y < 740).map((b) => b.text).join(" | ")}`);
   // 框宽伸到这一格的右边（下一个框或竖线），不贴着原文的字宽：换字体、译文变长也不折行
   const head = find("INTERNATIONAL")[0];
   assert(head.x + head.w > 370 && head.x + head.w < 381, `标题框伸到竖线为止：${head.x + head.w}`);

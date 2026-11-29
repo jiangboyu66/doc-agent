@@ -1709,74 +1709,142 @@ const lineChars = (l: Line) => l.spans.reduce((n, sp) => n + (sp.img ? 1 : sp.te
 const sameRow = (a: Line, b: Line) => Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) >= 0.5 * Math.min(a.bottom - a.top, b.bottom - b.top);
 
 /**
- * 表单页（检索报告）一行文字切成几个文本框：只在格与格之间切——两段文字之间有线框的竖线、这道空隙与上下几行的空隙对齐（成列的
- * 资料"Jitsuyo Shinan Koho ⇥ 1922-1996"），或者它比这一行其他的大空隙宽得多（同一行左右两个栏目）。其余的空隙是 OCR 文字层
- * 把同一句话排开了（"(Mit subi shi   Heavy   I ndus trie s"），整句放进一个框、词间写普通空格。
+ * 表单页（检索报告）一行文字切成几个文本框：只在格与格之间切——两段文字之间有线框的竖线、这道空隙与同一格里上下几行的空隙对齐
+ * （成列的资料"Jitsuyo Shinan Koho ⇥ 1922-1996"）、上下几行在这里都空着（两栏之间），或者它比这一行其他的大空隙宽得多（同一行
+ * 左右两个栏目），见 formCutMap。其余的空隙是 OCR 文字层把同一句话排开了（"(Mit subi shi   Heavy   I ndus trie s"），整句放进
+ * 一个框、词间写普通空格。
  * 原来按 3 个字宽切框、框里的空隙写成制表符：一句话被切成三四个框分别翻译（"（三菱重工" | "业株式会" | "社）"），
  * 框里没有制表位的制表符跳到 Word 默认制表位，译文中间留着大空白，显示编辑标记时满是箭头（2026-11-29 WO2017038541A1）
  */
 type FormSplit = {
   rules: Array<{ x: number; y0: number; y1: number }>;
+  /** 线框里的横线（格的上下分界）：成列的证据只在同一格里找（formCutMap） */
+  hrules: Array<{ y: number; x0: number; x1: number }>;
   /** 留在格线图里、没取出来的字形块（复选框、类别栏的 "A"）：文字不能并过它们 */
   marks: Array<{ x0: number; y0: number; x1: number; y1: number }>;
-  aligned: (l: Line, gap: { x0: number; x1: number }) => boolean;
+  /** 各行在哪些片段前切开（formCutMap 按整页算好：成列的证据要看上下几行） */
+  cuts: Map<Line, Set<number>>;
   /** 页面右边界（框最多伸到这里） */
   right: number;
 };
 
-function formCuts(l: Line, form: FormSplit): Set<number> {
-  const cuts = new Set<number>();
-  const wideMin = Math.max(1.2 * l.size, 12);
-  const gaps = l.spans.slice(1).map((sp, k) => ({ k: k + 1, x0: l.spans[k].x1, x1: sp.x0 })).filter((g) => g.x1 - g.x0 > wideMin);
-  const mid = (l.top + l.bottom) / 2;
-  const all = l.spans.slice(1).map((sp, k) => sp.x0 - l.spans[k].x1).filter((d) => d > 0).sort((a, b) => a - b);
-  const med = all.length ? all[Math.floor(all.length / 2)] : 0;
-  // 留在图里的字形（复选框 "[ ]" 的一半是识别出的 "["，一半留在图里）：空隙里有它，或者挨着它（2 pt 内）的字，都在这里切开，
-  // 挨着它的字独自成框、留在原处；否则 "See patent family annex." 并进前面的框往左移，图里的 "┐" 压在 "family" 上
-  const rowMarks = form.marks.filter((m) => m.y0 < l.bottom && m.y1 > l.top);
-  const touches = (sp: Span) => rowMarks.some((m) => m.x0 < sp.x1 + 2 && m.x1 > sp.x0 - 2);
-  l.spans.forEach((sp, k) => {
-    if (k === 0) return;
-    const a = l.spans[k - 1];
-    if (touches(a) || touches(sp) || rowMarks.some((m) => m.x0 < sp.x0 - 0.5 && m.x1 > a.x1 + 0.5)) cuts.add(k);
+/** 一行里第 k 个片段前的空隙 */
+type FormGap = { k: number; x0: number; x1: number; w: number };
+
+/**
+ * 表单页各行在哪些片段前切开（见 FormSplit 上面的说明）：
+ *   1. 留在图里的字形：空隙里有它，或者挨着它（2 pt 内）的字，都在这里切开；
+ *   2. 格线：两段文字之间有竖线；
+ *   3. 很宽的空隙：宽过 15 个字，或者宽过 10 个字、又是这一行一般词距的 4 倍以上（没测到竖线的小框、同一格里左右两项）；
+ *   4. 成列：与上下 3 行内、同一格里另一行的大空隙对齐，并且宽过 4 个字——
+ *      两边都对齐（同起同止，±2 pt）就够了：左边一列的字一样宽（年份 "1922-1996" / "1971-2016"）、右边一列左对齐；
+ *      只有一边对齐的，还要比这一行一般的词距宽得多（1.5 倍）或者本身就很宽（6 个字）；
+ *   5. 与同一格里另一行已经按 3、4 切开的列间距同一处起（右边一列左对齐）、宽过 4 个字的，也是这个列间距，一直传到不再变；
+ *   6. 两栏之间的空白：同一格里上下接连至少 4 行在这里都没有字，其中至少两行已经在这里切开，这几行在这里的空隙都切开。
+ * "同一格"：两行之间没有线框的横线挡在这道空隙上。原来跨过横线拿下一格的字作证据：日期 "27 September 2016 (27.09.16)" 里
+ * "September" 与 "2016" 之间的空隙，右端正好与下一格 "Japan Patent Office" 的词距对齐（差 0.9 pt），日期被切成
+ * "27 September" | "2016 (27.09.16)" 两个框分别翻译。JPO 的英文检索报告把词排得很开，一般词距就有 3 个字宽、列间距只比它宽三四成：
+ * 原来只认一边对齐、又要宽过一般词距 1.5 倍，两列的资料 "1922-1996 ⇥ Jitsuyo Shinan Toroku Koho"、
+ * "Kokai Jitsuyo Shinan Koho ⇥ 1971-2016" 都没切开，四列并成一两个框，译文的第二列对不上原来的位置。日文的类别说明左栏有几行
+ * 排到了栏边，与右栏的条目只隔 14 pt（"…一般的技術水準を示す" 与 "「T」国際出願日又は…"），左右两栏的两条说明并成一个框
+ * （2026-11-29 WO2017038541A1）
+ */
+function formCutMap(lines: Line[], form: Omit<FormSplit, "cuts">): Map<Line, Set<number>> {
+  const rows = [...lines].sort((a, b) => a.baseline - b.baseline).map((l) => {
+    const all: FormGap[] = l.spans.slice(1).map((sp, k) => ({ k: k + 1, x0: l.spans[k].x1, x1: sp.x0, w: sp.x0 - l.spans[k].x1 }));
+    const ws = all.map((g) => g.w).filter((d) => d > 0).sort((a, b) => a - b);
+    const wideMin = Math.max(1.2 * l.size, 12);
+    return { l, wide: all.filter((g) => g.w > wideMin), med: ws.length ? ws[Math.floor(ws.length / 2)] : 0, cuts: new Set<number>(), cols: new Set<number>() };
   });
-  for (const g of gaps) {
-    const w = g.x1 - g.x0;
-    // 格线：两段文字之间有竖线
-    const ruled = form.rules.some((r) => r.x > g.x0 - 1 && r.x < g.x1 + 1 && r.y0 <= mid && r.y1 >= mid);
-    // 没测到竖线的格（单独的小框）、同一格里左右两项（"□ C欄の続きにも…" 与 "「 パテントファミリーに関する別紙…"）：
-    // 空隙宽过 15 个字，或者宽过 10 个字、又是这一行一般词距的 4 倍以上
-    const far = w >= 15 * l.size || (w >= 10 * l.size && w >= 4 * med);
-    // 成列的资料：与上下几行的空隙对齐，并且比这一行一般的词距宽得多（成列排开的同一句话，词距都差不多），或者本身就很宽（6 个字以上）
-    const column = form.aligned(l, g) && w >= 4 * l.size && (w >= 1.5 * med || w >= 6 * l.size);
-    if (ruled || far || column) cuts.add(g.k);
-  }
-  return cuts;
-}
-
-/** 表单页各行的大空隙：与上下 3 行内另一行的大空隙对齐（同一处起、同一处止）的是栏与栏之间的空隙 */
-function formAligned(lines: Line[]): FormSplit["aligned"] {
-  const sorted = [...lines].sort((a, b) => a.baseline - b.baseline);
-  const wide = new Map<Line, Array<{ x0: number; x1: number }>>();
-  for (const l of sorted) {
-    const min = Math.max(1.2 * l.size, 12);
-    wide.set(l, l.spans.slice(1).map((sp, k) => ({ x0: l.spans[k].x1, x1: sp.x0 })).filter((g) => g.x1 - g.x0 > min));
-  }
-  return (l, g) => {
-    const i = sorted.indexOf(l);
-    if (i < 0) return false;
-    for (let j = Math.max(0, i - 3); j <= Math.min(sorted.length - 1, i + 3); j++) {
+  type Row = (typeof rows)[number];
+  const mid = (l: Line) => (l.top + l.bottom) / 2;
+  // 上下 3 行内、与它同在一格的行：两行之间没有横线挡在这道空隙的中间
+  const peers = (i: number, g: FormGap): Row[] => {
+    const out: Row[] = [];
+    const x = (g.x0 + g.x1) / 2;
+    for (let j = Math.max(0, i - 3); j <= Math.min(rows.length - 1, i + 3); j++) {
       if (j === i) continue;
-      if ((wide.get(sorted[j]) ?? []).some((h) => Math.min(g.x1, h.x1) > Math.max(g.x0, h.x0) && (Math.abs(g.x1 - h.x1) <= 2 || Math.abs(g.x0 - h.x0) <= 2))) return true;
+      const y0 = Math.min(mid(rows[i].l), mid(rows[j].l)), y1 = Math.max(mid(rows[i].l), mid(rows[j].l));
+      if (!form.hrules.some((r) => r.y > y0 && r.y < y1 && r.x0 <= x && r.x1 >= x)) out.push(rows[j]);
     }
-    return false;
+    return out;
   };
+  const overlap = (g: FormGap, h: FormGap) => Math.min(g.x1, h.x1) > Math.max(g.x0, h.x0);
+  rows.forEach((row, i) => {
+    const { l, wide, med, cuts, cols } = row;
+    const ymid = mid(l);
+    // 1. 留在图里的字形（复选框 "[ ]" 的一半是识别出的 "["，一半留在图里）：挨着它的字独自成框、留在原处；否则
+    // "See patent family annex." 并进前面的框往左移，图里的 "┐" 压在 "family" 上
+    const rowMarks = form.marks.filter((m) => m.y0 < l.bottom && m.y1 > l.top);
+    const touches = (sp: Span) => rowMarks.some((m) => m.x0 < sp.x1 + 2 && m.x1 > sp.x0 - 2);
+    l.spans.forEach((sp, k) => {
+      if (k === 0) return;
+      const a = l.spans[k - 1];
+      if (touches(a) || touches(sp) || rowMarks.some((m) => m.x0 < sp.x0 - 0.5 && m.x1 > a.x1 + 0.5)) cuts.add(k);
+    });
+    for (const g of wide) {
+      // 2. 格线
+      const ruled = form.rules.some((r) => r.x > g.x0 - 1 && r.x < g.x1 + 1 && r.y0 <= ymid && r.y1 >= ymid);
+      // 3. 很宽的空隙
+      const far = g.w >= 15 * l.size || (g.w >= 10 * l.size && g.w >= 4 * med);
+      // 4. 成列
+      const near = peers(i, g).flatMap((p) => p.wide).filter((h) => overlap(g, h));
+      const both = near.some((h) => Math.abs(g.x0 - h.x0) <= 2 && Math.abs(g.x1 - h.x1) <= 2);
+      const one = near.some((h) => Math.abs(g.x0 - h.x0) <= 2 || Math.abs(g.x1 - h.x1) <= 2);
+      const column = g.w >= 4 * l.size && (both || (one && (g.w >= 1.5 * med || g.w >= 6 * l.size)));
+      if (ruled || far || column) cuts.add(g.k);
+      if (far || column) cols.add(g.k);
+    }
+  });
+  // 5. 同一格里另一行已经切开的列间距：右边一列从同一处起
+  for (let changed = true, round = 0; changed && round < rows.length; round++) {
+    changed = false;
+    rows.forEach((row, i) => {
+      for (const g of row.wide) {
+        if (row.cuts.has(g.k) || g.w < 4 * row.l.size) continue;
+        if (!peers(i, g).some((p) => p.wide.some((h) => p.cols.has(h.k) && overlap(g, h) && Math.abs(g.x1 - h.x1) <= 2))) continue;
+        row.cuts.add(g.k); row.cols.add(g.k); changed = true;
+      }
+    });
+  }
+  // 6. 栏间的空白：同一格里上下接连至少 4 行在这里都没有字（空白宽过一个字），其中至少两行已经在这里切开——是两栏之间的空白，
+  // 这几行在这里的空隙都切开，哪怕只有两个字宽（左栏的字排到了栏边）
+  rows.forEach((row, i) => {
+    for (const h of row.wide) {
+      if (!row.cols.has(h.k)) continue;
+      let g0 = h.x0, g1 = h.x1;
+      const run = [row];
+      for (const dir of [-1, 1]) {
+        for (let j = i + dir; j >= 0 && j < rows.length; j += dir) {
+          const other = rows[j];
+          const y0 = Math.min(mid(row.l), mid(other.l)), y1 = Math.max(mid(row.l), mid(other.l)), x = (g0 + g1) / 2;
+          if (form.hrules.some((r) => r.y > y0 && r.y < y1 && r.x0 <= x && r.x1 >= x)) break;
+          let a = g0, b = g1;
+          for (const sp of other.l.spans) {
+            if (sp.x1 <= a || sp.x0 >= b) continue;
+            if ((sp.x0 + sp.x1) / 2 < x) a = Math.max(a, sp.x1); else b = Math.min(b, sp.x0);
+          }
+          if (b - a < row.l.size) break;
+          g0 = a; g1 = b;
+          run.push(other);
+        }
+      }
+      if (run.length < 4) continue;
+      const inGutter = (r: Row) => r.wide.find((g) => g.x0 <= g0 + 0.5 && g.x1 >= g1 - 0.5);
+      if (run.filter((r) => { const g = inGutter(r); return g && r.cols.has(g.k); }).length < 2) continue;
+      for (const r of run) {
+        const g = inGutter(r);
+        if (g && !r.cuts.has(g.k)) { r.cuts.add(g.k); r.cols.add(g.k); }
+      }
+    }
+  });
+  return new Map(rows.map((row) => [row.l, row.cuts]));
 }
 
-/** 一行文字 → 按页面坐标定位的文本框（按大间距切开，每一段一个；表单页按格切，见 formCuts） */
+/** 一行文字 → 按页面坐标定位的文本框（按大间距切开，每一段一个；表单页按格切，见 formCutMap） */
 function lineBoxes(l: Line, ctx: Ctx, form?: FormSplit): NonNullable<Para["textBoxes"]> {
   const groups: Span[][] = [];
-  const cuts = form ? formCuts(l, form) : undefined;
+  const cuts = form ? form.cuts.get(l) ?? new Set<number>() : undefined;
   l.spans.forEach((sp, k) => {
     const g = groups[groups.length - 1];
     if (g && (cuts ? !cuts.has(k) : sp.x0 - g[g.length - 1].x1 < 3 * l.size)) g.push(sp);
@@ -2813,9 +2881,11 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
     ctx.boxes = flow ? undefined : anchor.textBoxes;
     // 表单页：每行文字按格切成按原位置定位的文本框，压在垫底的格线图上
     const formLines = pre[pi].formLines ?? [];
-    const formSplit: FormSplit | undefined = formLines.length
-      ? { rules: pg.scan?.formRules ?? [], marks: pg.scan?.formMarks ?? [], aligned: formAligned(formLines), right: pg.width - 18 }
-      : undefined;
+    let formSplit: FormSplit | undefined;
+    if (formLines.length) {
+      const grid = { rules: pg.scan?.formRules ?? [], hrules: pg.scan?.formHRules ?? [], marks: pg.scan?.formMarks ?? [], right: pg.width - 18 };
+      formSplit = { ...grid, cuts: formCutMap(formLines, grid) };
+    }
     for (const l of formLines) anchor.textBoxes!.push(...lineBoxes(l, ctx, formSplit));
     // 没有文字层的文字页：每块文字一个按原位置定位的文本框，压在抹掉了字的底图上
     for (const tb of pre[pi].scanBlocks ?? []) anchor.textBoxes!.push(tb);

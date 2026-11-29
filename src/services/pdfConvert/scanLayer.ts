@@ -54,6 +54,11 @@ export interface ScanSplit {
    * （OCR 文字层把 "(Mitsubishi   Heavy   Industries" 排得很开），不同格的字各自成框（2026-11-29 WO2017038541A1 检索报告）
    */
   formRules?: Array<{ x: number; y0: number; y1: number }>;
+  /**
+   * 表单页线框里的横线（页面坐标，pt）：格的上下分界。调用方找"成列"的证据（上下几行的空隙对齐）时只在同一格里找：跨过横线拿
+   * 下一格的字作证据，日期 "27 September 2016" 被下一格 "Japan Patent Office" 的词距切成两个框（2026-11-29 WO2017038541A1）
+   */
+  formHRules?: Array<{ y: number; x0: number; x1: number }>;
   /** 表单页留在格线图里的字形块（复选框、类别栏的 "A"、没能取出的符号）：文字框不能并过、伸过它们 */
   formMarks?: Array<{ x0: number; y0: number; x1: number; y1: number }>;
   /**
@@ -383,6 +388,7 @@ export function splitScan(gray: Gray, box: Box, texts: TextBox[], opts: { blocks
     }
     // 竖线：线框和页上其他的框（右上角的"国际申请号"小框）都算
     split.formRules = formRules(data, w, h, box, pieces.filter((p) => p.kind === "graphic"));
+    split.formHRules = formHRules(data, w, h, box, pieces.filter((p) => p.kind === "graphic"));
     const marks: Box[] = [];
     for (const ids of words.values()) {
       const m = ids.map((i) => gl[i]);
@@ -443,6 +449,42 @@ function formRules(data: ArrayLike<number>, w: number, h: number, box: Box, fram
   const maxW = Math.max(3, Math.round((3 / bw) * w));
   return lines.filter((l) => l.c1 - l.c0 + 1 <= maxW).map((l) => ({
     x: box.x0 + (((l.c0 + l.c1 + 1) / 2) / w) * bw, y0: box.y0 + (l.r0 / h) * bh, y1: box.y0 + ((l.r1 + 1) / h) * bh,
+  }));
+}
+
+/**
+ * 表单页线框里的横线：逐行找连续的墨迹，长度不短于 40 pt（比一个词长得多：字的横笔、短的下划线不算），扫描的线偶尔断一两个
+ * 像素也接上；上下相邻几行（线宽）、横向重叠的并成一条，粗过 3 pt 的（实心的块、徽标）不算线。只看线框（frames）范围内。
+ * 返回页面坐标
+ */
+function formHRules(data: ArrayLike<number>, w: number, h: number, box: Box, frames: Box[]): Array<{ y: number; x0: number; x1: number }> {
+  const bw = box.x1 - box.x0, bh = box.y1 - box.y0;
+  const px = (x: number) => Math.round(((x - box.x0) / bw) * w), py = (y: number) => Math.round(((y - box.y0) / bh) * h);
+  const minRun = Math.max(16, Math.round((40 / bw) * w));
+  const runs: Array<{ r: number; c0: number; c1: number }> = [];
+  for (const f of frames) {
+    const c0 = Math.max(0, px(f.x0) - 2), c1 = Math.min(w - 1, px(f.x1) + 2), r0 = Math.max(0, py(f.y0) - 2), r1 = Math.min(h - 1, py(f.y1) + 2);
+    for (let r = r0; r <= r1; r++) {
+      let start = -1, gapLeft = 0;
+      for (let c = c0; c <= c1 + 1; c++) {
+        const dark = c <= c1 && data[r * w + c] < 128;
+        if (dark) { if (start < 0) start = c; gapLeft = 2; continue; }
+        if (start >= 0 && gapLeft > 0 && c <= c1) { gapLeft--; continue; }
+        if (start >= 0) { if (c - start >= minRun) runs.push({ r, c0: start, c1: c - 1 }); start = -1; }
+      }
+    }
+  }
+  // 上下相邻、横向重叠的并成一条线（框套着框时同一段线扫到两次，也并在一起）
+  runs.sort((a, b) => a.r - b.r || a.c0 - b.c0);
+  const lines: Array<{ r0: number; r1: number; c0: number; c1: number }> = [];
+  for (const rn of runs) {
+    const l = lines.find((o) => rn.r - o.r1 <= 1 && rn.c0 <= o.c1 && rn.c1 >= o.c0);
+    if (l) { l.r1 = Math.max(l.r1, rn.r); l.c0 = Math.min(l.c0, rn.c0); l.c1 = Math.max(l.c1, rn.c1); }
+    else lines.push({ r0: rn.r, r1: rn.r, c0: rn.c0, c1: rn.c1 });
+  }
+  const maxH = Math.max(3, Math.round((3 / bh) * h));
+  return lines.filter((l) => l.r1 - l.r0 + 1 <= maxH).map((l) => ({
+    y: box.y0 + (((l.r0 + l.r1 + 1) / 2) / h) * bh, x0: box.x0 + (l.c0 / w) * bw, x1: box.x0 + ((l.c1 + 1) / w) * bw,
   }));
 }
 
