@@ -1956,6 +1956,7 @@ await test("扫描件首页的识别文字按词摆放（scan-front-words.pdf）
 await test("扫描表单（scan-form.pdf，WIPO 检索报告的做法）：文字层漏掉的单个数字取出放回原句；同一格里排开的词一个框、词间普通空格，格与格之间（竖线、留在图里的复选框、成列的资料、栏间的空白）才分框，成列的证据只在同一格里找；类别字母、复选框留在格线图里", async () => {
   const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
   const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
+  const { ruleXAt, ruleYAt } = await import("../src/services/pdfConvert/scanLayer.js");
   const pdf = await fixture("scan-form.pdf");
   const [pg] = await extractPdf(pdf, { scanBlocks: true });
   const words = pg.scan?.formWords?.pieces ?? [];
@@ -1966,10 +1967,14 @@ await test("扫描表单（scan-form.pdf，WIPO 检索报告的做法）：文�
   // 类别栏的 "A"（不挨着文字）、两个复选框（空心方框）留在格线图里
   assert(!words.some((w) => w.x0 > 480 && w.y0 > 260 && w.y1 < 280), "类别栏的 A 不取出");
   assert(!words.some((w) => w.y0 > 400 && w.y1 < 416), `复选框不取出：${JSON.stringify(words.map((w) => [Math.round(w.x0), Math.round(w.y0)]))}`);
-  assert((pg.scan?.formRules ?? []).some((r) => Math.abs(r.x - 380) < 2) && (pg.scan?.formRules ?? []).some((r) => Math.abs(r.x - 450) < 2), "测出格与格之间的竖线");
+  const vrules = pg.scan?.formRules ?? [];
+  assert([380, 450].every((x) => vrules.some((r) => Math.abs(ruleXAt(r, (r.y0 + r.y1) / 2) - x) < 2)), "测出格与格之间的竖线");
   const hrules = pg.scan?.formHRules ?? [];
-  assert([110, 430, 500, 560, 620].every((y) => hrules.some((r) => Math.abs(r.y - y) < 2 && r.x0 < 60 && r.x1 > 540)), `测出格与格之间的横线：${JSON.stringify(hrules.map((r) => [Math.round(r.y), Math.round(r.x0), Math.round(r.x1)]))}`);
-  assert(!hrules.some((r) => r.y > 440 && r.y < 490), `成列资料那一格里没有横线（字的横笔、下划线不算）：${JSON.stringify(hrules.map((r) => Math.round(r.y)))}`);
+  const showH = JSON.stringify(hrules.map((r) => [r.x0, r.y0, r.x1, r.y1].map(Math.round)));
+  assert([110, 430, 500, 620].every((y) => hrules.some((r) => Math.abs(r.y0 - y) < 2 && Math.abs(r.y1 - y) < 2 && r.x0 < 60 && r.x1 > 540)), `测出格与格之间的横线：${showH}`);
+  // 日期格下面那条扫斜了 0.5°（右端低 4.3 pt）：仍是一条横线，两端的高度都对（原来按"太粗"丢掉）
+  assert(hrules.some((r) => Math.abs(r.y0 - 560) < 1.5 && Math.abs(r.y1 - 564.3) < 1.5 && r.x0 < 60 && r.x1 > 540), `扫斜 0.5° 的横线：${showH}`);
+  assert(!hrules.some((r) => ruleYAt(r, 300) > 440 && ruleYAt(r, 300) < 490), `成列资料那一格里没有横线（字的横笔、下划线不算）：${showH}`);
 
   const { data, report } = await pdfToDocx(pdf, { mode: "flow", scanBlocks: true });
   eq(report.textCoverage, 1, "文字完整性");
@@ -2005,13 +2010,13 @@ await test("扫描表单（scan-form.pdf，WIPO 检索报告的做法）：文�
   const para11 = find("[0011]").filter((b) => !b.text.includes("2003"))[0];
   assert(/^\[0011\] to \[0025\]$/.test(para11?.text ?? ""), `"[0011]" 后面是普通空格：${para11?.text}`);
   assert(/^\* Special categories/.test(find("Special categories")[0]?.text ?? ""), `"*" 后面是普通空格：${find("Special categories")[0]?.text}`);
-  // 成列的资料：每行按列分框。JPO 把词排得很开，列间距只比一般词距宽三四成：两行年份后的空隙两边都对齐（同起同止），
-  // 第二行 "Koho" 与年份之间的空隙与第一行的列间距同一处止，都切开；右边两列之间只有 23 pt（和词距差不多），两行都不切
+  // 成列的资料：每行按列分四框（文献名称 | 年份 | 文献名称 | 年份）。JPO 把词排得很开，列间距只比一般词距宽三四成：年份前后
+  // 都是栏界（同一位置、同样格式的年份成列）；末列的年份 "1996-2016" / "1994-2016" 从 464.9 起独立成框（1.2.3 并在文献名称后面）
   eq(find("1922-1996").length, 1, "第一列年份单独一框");
   assert(!find("1922-1996")[0].text.includes("Jitsuyo"), `成列的资料按列分框：${find("1922-1996")[0].text}`);
-  const dataRows = boxes.filter((b) => b.y > 445 && b.y < 470).sort((a, b) => a.y - b.y || a.x - b.x).map((b) => b.text);
-  eq(dataRows.join(" | "), "Jitsuyo Shinan Koho | 1922-1996 | Jitsuyo Shinan Toroku Koho 1996-2016 | Kokai Jitsuyo Shinan Koho | 1971-2016 | Toroku Jitsuyo Shinan Koho 1994-2016", "两行资料各分三框，位置对齐");
-  assert(boxes.filter((b) => /^(Jitsuyo Shinan Toroku|Toroku Jitsuyo)/.test(b.text)).every((b) => Math.abs(b.x - 299.25) < 1), "右边一列的框在原位");
+  const dataRows = boxes.filter((b) => b.y > 445 && b.y < 470).sort((a, b) => a.y - b.y || a.x - b.x);
+  eq(dataRows.map((b) => b.text).join(" | "), "Jitsuyo Shinan Koho | 1922-1996 | Jitsuyo Shinan Toroku Koho | 1996-2016 | Kokai Jitsuyo Shinan Koho | 1971-2016 | Toroku Jitsuyo Shinan Koho | 1994-2016", "两行资料各分四框");
+  eq(dataRows.map((b) => b.x.toFixed(1)).join(" "), "68.2 234.5 299.5 464.9 67.9 234.5 299.0 464.9", "每一框从原文这一列的起点起");
   // 日期格：下一格（隔着横线）"Japan Patent Office" 的词距右端正好在 "2016" 的起点，不作成列的证据，日期一个框
   const done = boxes.filter((b) => /September|\.09\.1/.test(b.text));
   eq(done.length, 1, `完成日期一个框：${done.map((b) => b.text).join(" | ")}`);
@@ -2024,10 +2029,360 @@ await test("扫描表单（scan-form.pdf，WIPO 检索报告的做法）：文�
     const lb = boxes.find((b) => plain(b.text).endsWith(l)), rb = boxes.find((b) => plain(b.text).startsWith(r));
     assert(lb && rb && lb !== rb && Math.abs(rb.x - 308) < 1, `左右两栏的说明各自一框：${lb?.text} | ${rb?.text}`);
   }
-  eq(boxes.filter((b) => b.y > 625 && b.y < 740).length, 18, `类别说明 9 行，每行左右两框（左栏两端排开的一行不拆）：${boxes.filter((b) => b.y > 625 && b.y < 740).map((b) => b.text).join(" | ")}`);
+  // 9 行逐行核对：每行左右两框，左框从 60 起、是左栏这一行的全文（两端排开的一行不拆），右框从 308（条目）或 331（续行）起
+  const truth = JSON.parse(await fs.readFile(path.join(here, "fixtures", "scan-form.truth.json"), "utf8"));
+  for (const want of truth.boxes.filter((b: any) => b.baseline > 630)) {
+    const got = boxes.filter((b) => Math.abs(b.x - want.x) < 1 && want.baseline - b.y > 0 && want.baseline - b.y < 9);
+    eq(got.map((b) => plain(b.text)).join(" | "), want.text, `类别说明第 ${(want.baseline - 635) / 13 + 1} 行从 ${want.x} 起的框`);
+  }
+  eq(boxes.filter((b) => b.y > 625 && b.y < 740).length, 18, "类别说明没有多出来的框");
   // 框宽伸到这一格的右边（下一个框或竖线），不贴着原文的字宽：换字体、译文变长也不折行
   const head = find("INTERNATIONAL")[0];
   assert(head.x + head.w > 370 && head.x + head.w < 381, `标题框伸到竖线为止：${head.x + head.w}`);
+});
+
+await test("扫描表单按标准答案逐项核对（scan-form.truth.json，生成脚本按版面写出，不拿转换结果当答案）：PDF 就是脚本写出的那一份；文字层的词、只在图里的字、画进图里的线与答案一致；每个文本框的位置、文字、放回的字形数与答案一致，没有多出来的框", async () => {
+  const { createHash } = await import("node:crypto");
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
+  const { pdfjsDataOptions } = await import("../src/services/pdfConvert/render.js");
+  const pdf = await fixture("scan-form.pdf");
+  const truth = JSON.parse(await fs.readFile(path.join(here, "fixtures", "scan-form.truth.json"), "utf8"));
+  eq(createHash("sha256").update(pdf).digest("hex"), truth.sha256, "scan-form.pdf 就是 scan-form.py 写出的那一份（改了脚本要一起重新生成 PDF 与答案）");
+  // 文字层：用 pdf.js 直接读，不经过版面分析
+  const pdfjs: any = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  const doc = await pdfjs.getDocument({ data: new Uint8Array(pdf), isOffscreenCanvasSupported: false, disableFontFace: true, useSystemFonts: false, verbosity: 0, ...pdfjsDataOptions() }).promise;
+  const items = ((await (await doc.getPage(1)).getTextContent()).items as any[]).filter((it) => it.str.trim())
+    .map((it) => ({ text: it.str as string, x: it.transform[4] as number, baseline: truth.page[1] - it.transform[5] }));
+  await doc.destroy();
+  // pdf.js 会把挨得近的两个词并成一项（"2 7" + "September"）：逐行比字（去掉空白、按 x 排），每一项的起点都是答案里某个词的起点
+  const byLine = (ws: Array<{ text: string; x: number; baseline: number }>) => {
+    const m = new Map<number, Array<{ text: string; x: number }>>();
+    for (const w of ws) { const k = Math.round(w.baseline * 2) / 2; m.set(k, [...(m.get(k) ?? []), w]); }
+    return [...m].sort((a, b) => a[0] - b[0]).map(([y, row]) => `${y}: ${row.sort((a, b) => a.x - b.x).map((w) => w.text).join("").replace(/\s+/g, "")}`);
+  };
+  eq(byLine(items).join("\n      "), byLine(truth.text).join("\n      "), "文字层逐行的字与答案一致");
+  const stray = items.filter((it) => !truth.text.some((w: any) => Math.abs(it.x - w.x) < 0.5 && Math.abs(it.baseline - w.baseline) < 0.5));
+  eq(JSON.stringify(stray), "[]", "文字层每一项都从答案里某个词的位置起");
+  // 格线图：画进去的每条线都测出来（两端 ±1.5 pt），没有多测出的线（复选框的边、字的笔画不算）
+  const [pg] = await extractPdf(pdf, { scanBlocks: true });
+  const traced: Record<string, Array<{ x0: number; y0: number; x1: number; y1: number }>> = { h: pg.scan?.formHRules ?? [], v: pg.scan?.formRules ?? [] };
+  const show = (rs: any[]) => JSON.stringify(rs.map((r) => [r.x0, r.y0, r.x1, r.y1].map((v: number) => Math.round(v * 10) / 10)));
+  for (const r of truth.rules) {
+    assert(traced[r.dir].some((t) => Math.abs(t.x0 - r.x0) < 1.5 && Math.abs(t.y0 - r.y0) < 1.5 && Math.abs(t.x1 - r.x1) < 1.5 && Math.abs(t.y1 - r.y1) < 1.5), `测出 ${r.dir === "h" ? "横" : "竖"}线 ${show([r])}：${show(traced[r.dir])}`);
+  }
+  eq(traced.h.length + traced.v.length, truth.rules.length, `没有多测出的线：${show(traced.h)} ${show(traced.v)}`);
+  // 只在图里的字：挨着文字的取出来（日期里的数字、逗号），类别栏孤零零的 "A" 留在图里
+  const pieces = pg.scan?.formWords?.pieces ?? [];
+  const near = (g: any) => pieces.some((p) => Math.abs(p.x0 - g.x) < 1.5 && p.y1 > g.baseline - 2 && p.y0 < g.baseline);
+  eq(truth.ink.filter(near).map((g: any) => g.text).join(""), "646,,66", "取出挨着文字的数字和逗号");
+  eq(pieces.length, 7, "只取出这 7 个");
+  // 文本框
+  const { data } = await pdfToDocx(pdf, { mode: "flow", scanBlocks: true });
+  const xml = new ZipPackage(data).readText("word/document.xml");
+  const unxml = (t: string) => t.replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+  const boxes = [...xml.matchAll(/<wp:anchor (?:(?!<wp:anchor )[\s\S])*?<wp:positionH relativeFrom="page"><wp:posOffset>(-?\d+)<\/wp:posOffset>(?:(?!<wp:anchor )[\s\S])*?<wp:positionV relativeFrom="page"><wp:posOffset>(-?\d+)<\/wp:posOffset>(?:(?!<wp:anchor )[\s\S])*?<w:txbxContent>([\s\S]*?)<\/w:txbxContent>/g)]
+    .map((m) => ({ x: +m[1] / 12700, y: +m[2] / 12700, text: unxml(m[3].replace(/<[^>]+>/g, "")), glyphs: (m[3].match(/name="pdf2word-glyph/g) ?? []).length }));
+  const flat = (t: string) => t.replace(/\s+/g, "");
+  const bad: string[] = [], used = new Set<object>();
+  for (const want of truth.boxes) {
+    const got = boxes.filter((b) => Math.abs(b.x - want.x) < 1 && want.baseline - b.y > 0 && want.baseline - b.y < 12);
+    got.forEach((b) => used.add(b));
+    if (got.length !== 1 || flat(got[0].text) !== flat(want.text) || got[0].glyphs !== want.glyphs)
+      bad.push(`基线 ${want.baseline}、从 ${want.x} 起：要 "${want.text}"（放回 ${want.glyphs} 个字形），得到 ${JSON.stringify(got.map((b) => [b.text, b.glyphs]))}`);
+  }
+  const extra = boxes.filter((b) => !used.has(b));
+  eq(bad.join("\n      "), "", "每个框与答案一致");
+  eq(JSON.stringify(extra.map((b) => [Math.round(b.x * 10) / 10, Math.round(b.y * 10) / 10, b.text])), "[]", "没有多出来的框");
+});
+
+// ---- 表单分框（formCutMap）的函数级测试：行由下面的小工具搭出来，与 pdf2word 交给它的行同样的字段 ----
+type FormW = [number, string, number];
+const formSpan = (x0: number, x1: number, text: string, y: number, size: number) =>
+  ({ text, x0, x1, top: y - 0.8 * size, bottom: y + 0.2 * size, baseline: y, size, font: "Helvetica", bold: false, italic: false, color: "000000" });
+/** 一行：size 是这一行的字号（pdf2word 取这一行主要的字号），sizes 是各段自己的字号（「」、标号可能大一号） */
+const formLine = (y: number, size: number, words: FormW[], sizes?: number[]) => {
+  const spans = words.map(([x0, t, x1], i) => formSpan(x0, x1, t, y, sizes?.[i] ?? size));
+  return { spans, x0: spans[0].x0, x1: spans[spans.length - 1].x1, top: Math.min(...spans.map((s) => s.top)), bottom: Math.max(...spans.map((s) => s.bottom)), baseline: y, size } as any;
+};
+const noGrid = { rules: [], hrules: [], marks: [], right: 577 };
+/** 每行切出来的框：[起点 x, 框里的字] */
+const formBoxes = async (lines: any[], grid: any = noGrid) => {
+  const { formCutMap } = await import("../src/services/pdfConvert/layout.js");
+  const m = formCutMap(lines, grid);
+  return lines.map((l) => {
+    const cuts = m.get(l) ?? new Set<number>(), out: Array<[number, string]> = [];
+    l.spans.forEach((s: any, k: number) => { if (!k || cuts.has(k)) out.push([s.x0, s.text]); else out[out.length - 1][1] += " " + s.text; });
+    return out;
+  });
+};
+
+await test("表单分框：审查意见的反例（2026-11-29）——排开的一句话里两边都对齐的 30 pt 词距不切；隔开 210 pt 的另一句话不按上面的栏界切；11、12、14 pt 的栏间距都切；JPO 资料每行四框", async () => {
+  const text = (bs: Array<Array<[number, string]>>) => bs.map((b) => b.map(([, t]) => t).join(" ‖ "));
+  // H1：单栏正文排开约 30 pt，"beta | gamma" 的词距与下一行两边都对齐
+  eq(JSON.stringify(text(await formBoxes([
+    formLine(100, 7, [[60, "alpha", 80], [110, "beta", 126], [156, "gamma", 178], [208, "delta", 228]]),
+    formLine(111.7, 7, [[70, "consectetur", 126], [156, "adipis", 190], [220, "elit", 240]]),
+  ]))), JSON.stringify(["alpha beta gamma delta", "consectetur adipis elit"]), "排开的正文一行一个框");
+  eq(JSON.stringify(text(await formBoxes([
+    formLine(100, 7, [[60, "first part of a sentence", 120], [150, "and its second part", 240]]),
+    formLine(111.7, 7, [[70, "another sentence", 120], [150, "goes on here", 230]]),
+  ]))), JSON.stringify(["first part of a sentence and its second part", "another sentence goes on here"]), "每行只有一道 30 pt 的空隙、两行同起同止，也不切");
+  // H2：两栏的两行、一行只有左栏，再往下 210 pt 是另一句话
+  const h2 = text(await formBoxes([
+    formLine(100, 7, [[60, "left column item one", 240], [300, "right column item one", 520]]),
+    formLine(111.7, 7, [[60, "left column item two", 235], [300, "right column item two", 500]]),
+    formLine(123.4, 7, [[60, "left only", 200]]),
+    formLine(333.4, 7, [[60, "an independent sentence much lower", 250], [266, "that goes on", 400]]),
+  ]));
+  eq(h2[3], "an independent sentence much lower that goes on", "隔开 210 pt 的一句话不按上面的栏界切");
+  eq(h2[0], "left column item one ‖ right column item one", "两栏的行仍切开");
+  // M1：两栏说明，右栏的条目从 308 起、续行从 331 起；最后一行左栏的字排到离右栏只有 14 / 12 / 11 pt
+  for (const narrow of [14, 12, 11]) {
+    const got = await formBoxes([
+      formLine(584, 7.5, [[60, '"A" document defining the general state', 294], [308, '"T" later document published', 470]]),
+      formLine(596, 7.5, [[60, "of the art", 86], [331, "after the filing date", 480]]),
+      formLine(608, 7.5, [[60, '"E" earlier application published on or', 297], [331, "to understand the principle", 490]]),
+      formLine(620, 7.5, [[60, "after the filing date", 163], [308, '"X" document of particular relevance', 500]]),
+      formLine(632, 7.5, [[60, '"L" document which may throw doubts', 308 - narrow], [308, '"Y" document of particular relevance', 500]]),
+    ]);
+    eq(JSON.stringify(got.map((b) => b.map(([x]) => x))), JSON.stringify([[60, 308], [60, 331], [60, 331], [60, 308], [60, 308]]), `栏间距 ${narrow} pt：每行左右两框，右框从 308 / 331 起`);
+  }
+  // JPO 资料（检索报告原件的词位置）：四列
+  const jpo = await formBoxes([
+    formLine(255.9, 7, [[68.2, "Jitsuyo", 89.4], [114.2, "Shinan", 135.5], [154.3, "Koho", 170.3], [234.5, "1922-1996", 267.1], [299.5, "Jitsuyo", 320.8], [345.6, "Shinan", 366.9], [385.4, "Toroku", 406.7], [426, "Koho", 441.9], [464.9, "1996-2016", 497.5]]),
+    formLine(267.6, 7, [[67.9, "Kokai", 85], [102.7, "Jitsuyo", 124], [148.8, "Shinan", 170.1], [188.9, "Koho", 204.8], [234.5, "1971-2016", 267.1], [299, "Toroku", 320.3], [339.8, "Jitsuyo", 361.1], [385.9, "Shinan", 407.2], [426, "Koho", 441.9], [464.9, "1994-2016", 497.5]]),
+  ]);
+  eq(JSON.stringify(text(jpo)), JSON.stringify(["Jitsuyo Shinan Koho ‖ 1922-1996 ‖ Jitsuyo Shinan Toroku Koho ‖ 1996-2016", "Kokai Jitsuyo Shinan Koho ‖ 1971-2016 ‖ Toroku Jitsuyo Shinan Koho ‖ 1994-2016"]), "资料每行四框");
+});
+
+await test("表单分框：真实检索报告的行（WO2017038541A1，日文版、英文版，scan-form-jpo-lines.json）——两栏说明每行左右两框（「」是单独的字、字距不匀）；右栏悬挂的标号不与正文拆开；右栏往左挪到只隔一个字宽、右栏换大一号的字，仍按栏切", async () => {
+  const sample = JSON.parse(await fs.readFile(path.join(here, "fixtures", "scan-form-jpo-lines.json"), "utf8"));
+  /** 样本的行；右栏（x ≥ 300）往左挪 dx、字放大 k 倍（以 300 为起点缩放：字宽、字距一起变） */
+  const rows = (part: any, dx = 0, k = 1) => part.lines.map((l: any) => formLine(l.baseline, l.size,
+    l.spans.map(([t, x0, x1]: [string, number, number]) => (x0 >= 300 ? [300 - dx + (x0 - 300) * k, t, 300 - dx + (x1 - 300) * k] : [x0, t, x1]) as FormW),
+    l.spans.map(([, x0, , size]: [string, number, number, number]) => (x0 >= 300 ? size * k : size))));
+  const grid = (part: any) => ({ rules: part.rules, hrules: part.hrules, marks: part.marks, right: part.right });
+  const starts = async (part: any, dx = 0, k = 1) => {
+    const ls = rows(part, dx, k), bs = await formBoxes(ls, grid(part));
+    return new Map<number, number[]>(ls.map((l: any, i: number) => [Math.round(l.baseline * 10) / 10, bs[i].map(([x]) => Math.round(x * 10) / 10)]));
+  };
+  // 日文版的类别说明：左栏 「A」「E」「L」「0」「P」 从 47.3 起、续行从 70 左右起；右栏 「T」「X」「Y」「&」 从 308.2 起、续行从 331 起
+  const legend: Array<[number, number, number]> = [[584.2, 47.3, 308.2], [596.4, 70.8, 331.2], [608.2, 47.3, 331], [620.4, 69.8, 308.2], [632.6, 47.3, 331],
+    [644.4, 71.8, 308.2], [656.4, 70.8, 330.7], [668.2, 47.3, 331.7], [680.2, 47.3, 308.2]];
+  for (const [dx, k, what] of [[0, 1, "原样"], [4, 1, "右栏往左挪 4 pt（栏间距 9.8 pt）"], [6, 1, "右栏往左挪 6 pt（7.8 pt，约一个字宽）"], [7, 1, "右栏往左挪 7 pt（6.8 pt）"], [0, 8.5 / 7.5, "右栏换 8.5 pt 的字"], [6, 8.5 / 7.5, "右栏换 8.5 pt 的字、往左挪 6 pt"]] as Array<[number, number, string]>) {
+    const got = await starts(sample.ja, dx, k);
+    const want = (x: number) => Math.round((x >= 300 ? 300 - dx + (x - 300) * k : x) * 10) / 10;
+    for (const [y, l, r] of legend) {
+      const g = got.get(y) ?? [];
+      assert(g.length === 2 && Math.abs(g[0] - want(l)) <= 0.2 && Math.abs(g[1] - want(r)) <= 0.2, `${what}：${y} 这一行左右两框，从 ${want(l)}、${want(r)} 起：${JSON.stringify(g)}`);
+    }
+  }
+  const ja = await starts(sample.ja);
+  eq(JSON.stringify(ja.get(701.8)), "[43,307.4]", "国际调查完成日 | 发送日：两格两框");
+  eq(JSON.stringify(ja.get(712.1)), "[148.3,436.8]", "两个日期各一框");
+  // 英文版：资料四列；两栏说明里右栏悬挂的标号（"'T" later document"、"Y" document"）与正文同一框；日期格一格一框
+  const en = await starts(sample.en);
+  eq(JSON.stringify(en.get(255.9)), "[68.2,234.5,299.5,464.9]", "资料第一行四框");
+  eq(JSON.stringify(en.get(267.6)), "[67.9,234.5,299,464.9]", "资料第二行四框");
+  eq(JSON.stringify(en.get(616.8)), "[316.6]", "'T\" later document …：标号与正文一个框（标号在栏界里、正文与续行对齐，不在标号后切）");
+  eq(JSON.stringify(en.get(674)), "[316.6]", "\"Y\" document …：标号与正文一个框");
+  eq(JSON.stringify(en.get(632.4)), "[70.3,335.3]", "左栏续行 | 右栏续行");
+  eq(JSON.stringify(en.get(653.1)), "[70.8,336]", "左栏续行 | 右栏续行");
+  eq(JSON.stringify(en.get(745.7)), "[68.2,339.4]", "完成日期、发送日期各一框（日期中间排开的词距不切）");
+  eq(JSON.stringify(en.get(788.2)), "[67.9]", "地址一行一框");
+});
+
+await test("表单分框：随机生成的版面（固定种子）——正文（一般词距、JPO 排开、两端对齐）不切；表格按列切；两栏说明（栏间距 0.9–3 个字、右栏条目与续行两个起点、日文一字一段、右栏字号不同）每行恰好在右栏起点切一刀；OCR 在两行同一处恰好留了大空隙的正文不切", async () => {
+  const { formCutMap } = await import("../src/services/pdfConvert/layout.js");
+  let seed = 12345;
+  const rnd = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
+  const U = (a: number, b: number) => a + (b - a) * rnd();
+  const pick = <T,>(xs: T[]) => xs[Math.floor(rnd() * xs.length)];
+  const width = (t: string, size: number) => t.length * 0.55 * size;
+  const cut = (lines: any[]) => formCutMap(lines, noGrid);
+  const wordOf = () => { const r = rnd(); return r < 0.05 ? pick(["2016", "2009", "17", "2003"]) : r < 0.1 ? pick(["1922-1996", "27.09.2016", "04.10.16", "2014-239384", "12-15"]) : "w".repeat(2 + Math.floor(rnd() * 8)); };
+  // 1. 正文：2–6 行，一般词距或 JPO 排开（2.3–3.6 个字），左对齐或两端对齐：不切
+  let proseCuts = 0, proseLines = 0;
+  for (let trial = 0; trial < 400; trial++) {
+    const size = pick([7, 7.5, 8.4]), spread = rnd() < 0.7, justify = rnd() < 0.5, x0 = 60, x1 = U(380, 545), n = 2 + Math.floor(rnd() * 5);
+    const lines: any[] = [];
+    for (let li = 0; li < n; li++) {
+      const words: string[] = []; let wsum = 0;
+      const gapMin = spread ? 2.3 * size : 0.25 * size, gapMax = spread ? 3.6 * size : 0.3 * size;
+      while (true) { const t = wordOf(); if (wsum + width(t, size) + words.length * gapMin > x1 - x0) break; words.push(t); wsum += width(t, size); }
+      if (words.length < 2) continue;
+      const ws: FormW[] = []; let x = x0;
+      const even = (x1 - x0 - wsum) / (words.length - 1);
+      for (const t of words) { ws.push([x, t, x + width(t, size)]); x += width(t, size) + (justify && li < n - 1 ? Math.min(even, gapMax * 1.15) : U(gapMin, gapMax)); }
+      lines.push(formLine(100 + li * 1.67 * size, size, ws));
+    }
+    if (lines.length < 2) continue;
+    const m = cut(lines);
+    for (const l of lines) { proseLines++; proseCuts += m.get(l)?.size ?? 0; }
+  }
+  eq(proseCuts, 0, `正文 ${proseLines} 行不切`);
+  // 2. 表格：2–5 行、2–4 列左对齐，格里的词排开，列间距至少 6 个字：每行的框数 = 有字的格数
+  let tableRows = 0, tableWrong = 0;
+  for (let trial = 0; trial < 400; trial++) {
+    const size = pick([7, 7.5, 8.4]), cols = 2 + Math.floor(rnd() * 3), rowsN = 2 + Math.floor(rnd() * 4);
+    const starts = [60];
+    for (let c = 1; c < cols; c++) starts.push(starts[c - 1] + U(110, 160));
+    if (starts[cols - 1] + 60 > 560) continue;
+    const lines: any[] = [], want: number[] = [];
+    for (let r = 0; r < rowsN; r++) {
+      const ws: FormW[] = []; let cells = 0;
+      for (let c = 0; c < cols; c++) {
+        const limit = (c + 1 < cols ? starts[c + 1] - 6 * size : 560) - starts[c], k = 1 + Math.floor(rnd() * 3);
+        let x = starts[c], any = false;
+        for (let i = 0; i < k; i++) { const t = "w".repeat(2 + Math.floor(rnd() * 7)); if (x + width(t, size) - starts[c] > limit) break; ws.push([x, t, x + width(t, size)]); x += width(t, size) + U(2.3, 3.6) * size; any = true; }
+        if (any) cells++;
+      }
+      lines.push(formLine(100 + r * 1.67 * size, size, ws)); want.push(cells);
+    }
+    const m = cut(lines);
+    lines.forEach((l, i) => { tableRows++; if (1 + (m.get(l)?.size ?? 0) !== want[i]) tableWrong++; });
+  }
+  eq(tableWrong, 0, `表格 ${tableRows} 行按列切`);
+  // 3. 两栏说明：左栏从 60 起、排到 L（两端对齐），条目的末行短；右栏条目从 R = L + 栏间距起、续行缩进 2–4 个字；一半是日文（一字一段）
+  let legRows = 0, legWrong = 0;
+  for (let trial = 0; trial < 300; trial++) {
+    const size = pick([7, 7.5, 8.4]), rsize = rnd() < 0.3 ? size * U(0.9, 1.2) : size, ja = rnd() < 0.5;
+    const L = U(250, 300), G = U(0.9, 3) * Math.max(size, rsize), R = L + G, indent = U(2, 4) * rsize, E = U(520, 545);
+    const column = (n: number) => {
+      const out: Array<{ first: boolean; frac: number } | null> = [];
+      while (out.length < n) { const k = 1 + Math.floor(rnd() * 3); for (let i = 0; i < k && out.length < n; i++) out.push({ first: i === 0, frac: i < k - 1 ? 1 : U(0.15, 0.85) }); }
+      return out;
+    };
+    const n = 5 + Math.floor(rnd() * 6), left = column(n), right = column(n);
+    if (rnd() < 0.3) left[n - 1] = null;
+    const fill = (x0: number, x1: number, sz: number, full: boolean): FormW[] => {
+      const ws: FormW[] = [];
+      if (ja) {
+        const cw = sz * U(0.95, 1.05);
+        for (let x = x0; x + cw <= x1 + 0.01; x += cw + U(0, 0.6)) ws.push([x, "字", x + cw]);
+        if (full && ws.length > 1) { const d = (x1 - ws[ws.length - 1][2]) / (ws.length - 1); ws.forEach((w, i) => { ws[i] = [w[0] + i * d, w[1], w[2] + i * d]; }); }
+        return ws;
+      }
+      const words: string[] = []; let wsum = 0;
+      while (true) { const t = "w".repeat(2 + Math.floor(rnd() * 8)); if (wsum + width(t, sz) + words.length * 0.25 * sz > x1 - x0) break; words.push(t); wsum += width(t, sz); }
+      if (!words.length) return ws;
+      const even = words.length > 1 ? (x1 - x0 - wsum) / (words.length - 1) : 0;
+      let x = x0;
+      for (const t of words) { ws.push([x, t, x + width(t, sz)]); x += width(t, sz) + (full ? even : U(0.25, 0.3) * sz); }
+      return ws;
+    };
+    const lines: any[] = [], want: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const a = left[i], b = right[i];
+      const lw = a ? fill(60, a.frac === 1 ? L : 60 + (L - 60) * a.frac, size, a.frac === 1) : [];
+      const rx = b ? (b.first ? R : R + indent) : 0;
+      const rw = b ? fill(rx, b.frac === 1 ? E : rx + (E - rx) * b.frac, rsize, false) : [];
+      if (!lw.length && !rw.length) continue;
+      lines.push(formLine(100 + i * 1.7 * Math.max(size, rsize), Math.max(size, rsize), [...lw, ...rw], [...lw.map(() => size), ...rw.map(() => rsize)]));
+      want.push(lw.length && rw.length ? lw.length : -1);
+    }
+    const m = cut(lines);
+    lines.forEach((l, i) => { legRows++; const cs = [...(m.get(l) ?? [])]; if (!(want[i] < 0 ? cs.length === 0 : cs.length === 1 && cs[0] === want[i])) legWrong++; });
+  }
+  eq(legWrong, 0, `两栏说明 ${legRows} 行，每行恰好在右栏起点切一刀`);
+  // 4. 极端的排开正文：每行都照抄上一行的一道词距（两边都对齐），词距都在 2.6–3.6 个字之间：不切
+  let advLines = 0, advCuts = 0;
+  for (let trial = 0; trial < 600; trial++) {
+    const size = pick([7, 7.5, 8.4]), x0 = 60, x1 = U(380, 545), n = 2 + Math.floor(rnd() * 4), gap = () => U(2.6, 3.6) * size;
+    const lines: any[] = []; let prev: FormW[] | null = null;
+    for (let li = 0; li < n; li++) {
+      let ws: FormW[] = [];
+      if (prev && prev.length > 2) {
+        const k = 1 + Math.floor(rnd() * (prev.length - 1)), a0 = prev[k - 1][2], a1 = prev[k][0], lw: FormW[] = [];
+        let x = a0;
+        while (true) { const t = "w".repeat(2 + Math.floor(rnd() * 8)), w = width(t, size); if (x - w < x0) break; lw.unshift([x - w, t, x]); x -= w + gap(); }
+        ws = lw; x = a1;
+        while (true) { const t = "w".repeat(2 + Math.floor(rnd() * 8)), w = width(t, size); if (x + w > x1) break; ws.push([x, t, x + w]); x += w + gap(); }
+        if (!lw.length) ws = [];
+      } else {
+        let x = x0;
+        while (true) { const t = "w".repeat(2 + Math.floor(rnd() * 8)), w = width(t, size); if (x + w > x1) break; ws.push([x, t, x + w]); x += w + gap(); }
+      }
+      if (ws.length < 3) break;
+      lines.push(formLine(100 + li * 1.67 * size, size, ws)); prev = ws;
+    }
+    if (lines.length < 2) continue;
+    const m = cut(lines);
+    for (const l of lines) { advLines++; advCuts += m.get(l)?.size ?? 0; }
+  }
+  eq(advCuts, 0, `照抄词距的排开正文 ${advLines} 行不切`);
+  // 5. OCR 的正文：一般词距，约八分之一的词距是 OCR 留的大空隙（0.8–3 个字），下一行有六成照抄上一行的一道（两边都对齐，只抄一次）。
+  //    两行恰好同起同止的窄空隙是弱证据，不切；剩下的是一行里 4 个字以上的大空隙、右端又与上下一行的空隙对齐（同一处起），
+  //    这样的切口不超过行数的 1%（这个种子下 2366 行切 6 处；换 6 个种子 0.16%–0.59%；1.2.3 约 0.1%，但两栏说明错 18%）
+  let noisyLines = 0, noisyCuts = 0;
+  for (let trial = 0; trial < 600; trial++) {
+    const size = pick([7, 7.5, 8.4]), x0 = 60, x1 = U(380, 545), n = 2 + Math.floor(rnd() * 5);
+    const lines: any[] = []; let odd: Array<[number, number]> = [], copied = false;
+    for (let li = 0; li < n; li++) {
+      const ws: FormW[] = [], copy: [number, number] | null = odd.length && !copied && rnd() < 0.6 ? pick(odd) : null, mine: Array<[number, number]> = [];
+      copied = !!copy;
+      let x = x0;
+      while (true) {
+        const t = "w".repeat(1 + Math.floor(rnd() * 8)), w = width(t, size);
+        if (copy && x < copy[0] && x + w > copy[0] - 0.5 * size) {
+          const w2 = copy[0] - x; if (w2 > 0.4 * size) ws.push([x, "w".repeat(Math.max(1, Math.round(w2 / (0.55 * size)))), copy[0]]);
+          x = copy[1]; mine.push(copy); continue;
+        }
+        if (x + w > x1) break;
+        ws.push([x, t, x + w]);
+        const g = rnd() < 0.12 ? U(0.8, 3) * size : U(0.25, 0.32) * size;
+        if (g > 0.5 * size) mine.push([x + w, x + w + g]);
+        x += w + g;
+      }
+      if (ws.length < 3) break;
+      lines.push(formLine(100 + li * 1.67 * size, size, ws)); odd = mine;
+    }
+    if (lines.length < 2) continue;
+    const m = cut(lines);
+    for (const l of lines) { noisyLines++; noisyCuts += m.get(l)?.size ?? 0; }
+  }
+  assert(noisyCuts <= 0.01 * noisyLines, `OCR 正文 ${noisyLines} 行切了 ${noisyCuts} 处`);
+});
+
+await test("线框测线（traceRules）：0°、0.5°、1° 的横线（抗锯齿的、一个像素一阶的）、0.5° 的竖线都测出来，两端位置对（±1 pt）；38 pt 的短线不算 40 pt 的横线", async () => {
+  const { traceRules } = await import("../src/services/pdfConvert/scanLayer.js");
+  // 1 像素 = 1 pt；线宽 0.75 pt，按 4×4 子像素算覆盖率画灰度（扫描、缩放后的样子）
+  const W0 = 600, H0 = 600, box = { x0: 0, y0: 0, x1: W0, y1: H0 }, frames = [{ x0: 20, y0: 20, x1: 580, y1: 580 }];
+  const blank = () => new Uint8Array(W0 * H0).fill(255);
+  const coverage = (d: Uint8Array, ax: number, ay: number, bx: number, by: number, th: number) => {
+    const len = Math.hypot(bx - ax, by - ay), ux = (bx - ax) / len, uy = (by - ay) / len;
+    for (let y = Math.floor(Math.min(ay, by) - 2); y <= Math.max(ay, by) + 2; y++) for (let x = Math.floor(Math.min(ax, bx) - 2); x <= Math.max(ax, bx) + 2; x++) {
+      let cov = 0;
+      for (let a = 0; a < 4; a++) for (let b = 0; b < 4; b++) {
+        const px = x + (a + 0.5) / 4 - ax, py = y + (b + 0.5) / 4 - ay, along = px * ux + py * uy;
+        if (along >= 0 && along <= len && Math.abs(px * uy - py * ux) <= th / 2) cov++;
+      }
+      if (cov) d[y * W0 + x] = Math.min(d[y * W0 + x], Math.round(255 * (1 - cov / 16)));
+    }
+  };
+  const steps = (d: Uint8Array, x0: number, y0: number, len: number, deg: number) => {
+    const t = Math.tan((deg * Math.PI) / 180);
+    for (let x = x0; x < x0 + len; x++) d[Math.round(y0 + (x - x0) * t) * W0 + x] = 0;
+  };
+  const near = (r: any, x0: number, y0: number, x1: number, y1: number) => Math.abs(r.x0 - x0) <= 1 && Math.abs(r.y0 - y0) <= 1 && Math.abs(r.x1 - x1) <= 1 && Math.abs(r.y1 - y1) <= 1;
+  const show = (rs: any[]) => JSON.stringify(rs.map((r) => [r.x0, r.y0, r.x1, r.y1].map((v: number) => Math.round(v * 10) / 10)));
+  for (const deg of [0, 0.5, 1]) {
+    const dy = 500 * Math.tan((deg * Math.PI) / 180);
+    const a = blank(); coverage(a, 50, 100.5, 550, 100.5 + dy, 0.75);
+    const ha = traceRules(a, W0, H0, box, frames, "h", 40);
+    assert(ha.length === 1 && near(ha[0], 50, 100.5, 550, 100.5 + dy), `${deg}° 抗锯齿的横线：${show(ha)}`);
+    const b = blank(); steps(b, 50, 100, 500, deg);
+    const hb = traceRules(b, W0, H0, box, frames, "h", 40);
+    assert(hb.length === 1 && near(hb[0], 50, 100.5, 550, 100.5 + dy), `${deg}° 一个像素一阶的横线：${show(hb)}`);
+  }
+  const v = blank(); coverage(v, 300.5, 50, 300.5 + 500 * Math.tan((0.5 * Math.PI) / 180), 550, 0.75);
+  const vr = traceRules(v, W0, H0, box, frames, "v", 14);
+  assert(vr.length === 1 && near(vr[0], 300.5, 50, 300.5 + 500 * Math.tan((0.5 * Math.PI) / 180), 550), `0.5° 的竖线：${show(vr)}`);
+  const c = blank(); for (let x = 100; x < 138; x++) c[100 * W0 + x] = 0;
+  eq(show(traceRules(c, W0, H0, box, frames, "h", 40)), "[]", "38 pt 的线不算 40 pt 以上的横线");
+  const d = blank(); for (let x = 100; x < 142; x++) d[100 * W0 + x] = 0;
+  eq(traceRules(d, W0, H0, box, frames, "h", 40).length, 1, "42 pt 的线算");
 });
 
 await test("浮动图片的段落相对位置从段落顶部（含段前距）量起", async () => {

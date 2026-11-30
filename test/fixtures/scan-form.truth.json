@@ -1,0 +1,1206 @@
+{
+"pdf": "scan-form.pdf",
+"sha256": "e17f54d7e0b6a54f9b113d6cdbf10ac39f532dfd5a0ad0a2268f6f589947fbe7",
+"page": [
+595.0,
+842.0
+],
+"text": [
+{
+"x": 60,
+"baseline": 99,
+"size": 10,
+"text": "INTERNATIONAL"
+},
+{
+"x": 160,
+"baseline": 99,
+"size": 10,
+"text": "SEARCH REPORT"
+},
+{
+"x": 390,
+"baseline": 99,
+"size": 8,
+"text": "International application No."
+},
+{
+"x": 60,
+"baseline": 134,
+"size": 9,
+"text": "JP"
+},
+{
+"x": 76.5,
+"baseline": 134,
+"size": 9,
+"text": "2003-244728"
+},
+{
+"x": 137.54,
+"baseline": 134,
+"size": 9,
+"text": "A"
+},
+{
+"x": 157.54,
+"baseline": 134,
+"size": 9,
+"text": "(Mit"
+},
+{
+"x": 181.54,
+"baseline": 134,
+"size": 9,
+"text": "subi"
+},
+{
+"x": 207.04,
+"baseline": 134,
+"size": 9,
+"text": "shi"
+},
+{
+"x": 252.55,
+"baseline": 134,
+"size": 9,
+"text": "Heavy"
+},
+{
+"x": 308.05,
+"baseline": 134,
+"size": 9,
+"text": "Industries,"
+},
+{
+"x": 371.57,
+"baseline": 134,
+"size": 9,
+"text": "Ltd.),"
+},
+{
+"x": 470,
+"baseline": 134,
+"size": 9,
+"text": "1-17"
+},
+{
+"x": 60,
+"baseline": 160,
+"size": 9,
+"text": "paragraphs [0023] to [0032]"
+},
+{
+"x": 60,
+"baseline": 274,
+"size": 9,
+"text": "Date of mailing:"
+},
+{
+"x": 142.52,
+"baseline": 274,
+"size": 9,
+"text": "2 0 1"
+},
+{
+"x": 174.34,
+"baseline": 274,
+"size": 9,
+"text": "( 0"
+},
+{
+"x": 191.45,
+"baseline": 274,
+"size": 9,
+"text": ". 1 0 . 1"
+},
+{
+"x": 228.08,
+"baseline": 274,
+"size": 9,
+"text": ")"
+},
+{
+"x": 60,
+"baseline": 330,
+"size": 9,
+"text": "JP"
+},
+{
+"x": 76.5,
+"baseline": 330,
+"size": 9,
+"text": "2014-239384"
+},
+{
+"x": 137.54,
+"baseline": 330,
+"size": 9,
+"text": "A"
+},
+{
+"x": 157.54,
+"baseline": 330,
+"size": 9,
+"text": "(Yahoo"
+},
+{
+"x": 216.56,
+"baseline": 330,
+"size": 9,
+"text": "Japan"
+},
+{
+"x": 271.07,
+"baseline": 330,
+"size": 9,
+"text": "Corp.)"
+},
+{
+"x": 60,
+"baseline": 350,
+"size": 9,
+"text": "paragraphs [0011] to [0025], 2003."
+},
+{
+"x": 216.1,
+"baseline": 350,
+"size": 9,
+"text": "08."
+},
+{
+"x": 246.61,
+"baseline": 350,
+"size": 9,
+"text": "29"
+},
+{
+"x": 60,
+"baseline": 368,
+"size": 9,
+"text": "paragraphs"
+},
+{
+"x": 300,
+"baseline": 368,
+"size": 9,
+"text": "[0011]"
+},
+{
+"x": 339.02,
+"baseline": 368,
+"size": 9,
+"text": "to [0025]"
+},
+{
+"x": 60,
+"baseline": 382,
+"size": 8,
+"text": "*"
+},
+{
+"x": 77.11,
+"baseline": 382,
+"size": 8,
+"text": "Special categories of cited documents:"
+},
+{
+"x": 78,
+"baseline": 412,
+"size": 8,
+"text": "Further documents are listed in the continuation of Box C."
+},
+{
+"x": 300,
+"baseline": 412,
+"size": 9,
+"text": "["
+},
+{
+"x": 318,
+"baseline": 412,
+"size": 8,
+"text": "See patent family annex."
+},
+{
+"x": 60,
+"baseline": 445,
+"size": 7,
+"text": "Documentation searched other than minimum documentation"
+},
+{
+"x": 68.2,
+"baseline": 457,
+"size": 7,
+"text": "Jitsuyo"
+},
+{
+"x": 114.2,
+"baseline": 457,
+"size": 7,
+"text": "Shinan"
+},
+{
+"x": 154.3,
+"baseline": 457,
+"size": 7,
+"text": "Koho"
+},
+{
+"x": 234.5,
+"baseline": 457,
+"size": 7,
+"text": "1922-1996"
+},
+{
+"x": 299.5,
+"baseline": 457,
+"size": 7,
+"text": "Jitsuyo"
+},
+{
+"x": 345.6,
+"baseline": 457,
+"size": 7,
+"text": "Shinan"
+},
+{
+"x": 385.4,
+"baseline": 457,
+"size": 7,
+"text": "Toroku"
+},
+{
+"x": 426.0,
+"baseline": 457,
+"size": 7,
+"text": "Koho"
+},
+{
+"x": 464.9,
+"baseline": 457,
+"size": 7,
+"text": "1996-2016"
+},
+{
+"x": 67.9,
+"baseline": 469,
+"size": 7,
+"text": "Kokai"
+},
+{
+"x": 102.7,
+"baseline": 469,
+"size": 7,
+"text": "Jitsuyo"
+},
+{
+"x": 148.8,
+"baseline": 469,
+"size": 7,
+"text": "Shinan"
+},
+{
+"x": 188.9,
+"baseline": 469,
+"size": 7,
+"text": "Koho"
+},
+{
+"x": 234.5,
+"baseline": 469,
+"size": 7,
+"text": "1971-2016"
+},
+{
+"x": 299.0,
+"baseline": 469,
+"size": 7,
+"text": "Toroku"
+},
+{
+"x": 339.8,
+"baseline": 469,
+"size": 7,
+"text": "Jitsuyo"
+},
+{
+"x": 385.9,
+"baseline": 469,
+"size": 7,
+"text": "Shinan"
+},
+{
+"x": 426.0,
+"baseline": 469,
+"size": 7,
+"text": "Koho"
+},
+{
+"x": 464.9,
+"baseline": 469,
+"size": 7,
+"text": "1994-2016"
+},
+{
+"x": 60,
+"baseline": 515,
+"size": 7,
+"text": "Date of the actual completion of the international search"
+},
+{
+"x": 60,
+"baseline": 530,
+"size": 7,
+"text": "2 7"
+},
+{
+"x": 73.73,
+"baseline": 530,
+"size": 7,
+"text": "September"
+},
+{
+"x": 141.97,
+"baseline": 530,
+"size": 7,
+"text": "2 0 1"
+},
+{
+"x": 162.63,
+"baseline": 530,
+"size": 7,
+"text": "( 2 7 .09.1"
+},
+{
+"x": 199.24,
+"baseline": 530,
+"size": 7,
+"text": ")"
+},
+{
+"x": 60,
+"baseline": 575,
+"size": 7,
+"text": "Name and mailing address of the ISA/"
+},
+{
+"x": 310,
+"baseline": 575,
+"size": 7,
+"text": "Authorized officer"
+},
+{
+"x": 68,
+"baseline": 590,
+"size": 7,
+"text": "Japan"
+},
+{
+"x": 107.07,
+"baseline": 590,
+"size": 7,
+"text": "Patent"
+},
+{
+"x": 142.47,
+"baseline": 590,
+"size": 7,
+"text": "Office"
+},
+{
+"x": 68,
+"baseline": 602,
+"size": 7,
+"text": "3-4-3, Kasumigaseki, Chiyoda-ku, Tokyo"
+},
+{
+"x": 308,
+"baseline": 635,
+"size": 7,
+"text": "\"T\" later document published after the international"
+},
+{
+"x": 60,
+"baseline": 635,
+"size": 7,
+"text": "\"A\""
+},
+{
+"x": 78.44,
+"baseline": 635,
+"size": 7,
+"text": "document"
+},
+{
+"x": 117.98,
+"baseline": 635,
+"size": 7,
+"text": "defining"
+},
+{
+"x": 151.3,
+"baseline": 635,
+"size": 7,
+"text": "the"
+},
+{
+"x": 169.83,
+"baseline": 635,
+"size": 7,
+"text": "general"
+},
+{
+"x": 201.98,
+"baseline": 635,
+"size": 7,
+"text": "state"
+},
+{
+"x": 225.96,
+"baseline": 635,
+"size": 7,
+"text": "of"
+},
+{
+"x": 240.6,
+"baseline": 635,
+"size": 7,
+"text": "the"
+},
+{
+"x": 259.14,
+"baseline": 635,
+"size": 7,
+"text": "art"
+},
+{
+"x": 276.11,
+"baseline": 635,
+"size": 7,
+"text": "which"
+},
+{
+"x": 331,
+"baseline": 648,
+"size": 7,
+"text": "filing date and not in conflict with the application"
+},
+{
+"x": 60,
+"baseline": 648,
+"size": 7,
+"text": "is not considered to be of particular relevance"
+},
+{
+"x": 331,
+"baseline": 661,
+"size": 7,
+"text": "but cited to understand the principle or theory"
+},
+{
+"x": 60,
+"baseline": 661,
+"size": 7,
+"text": "\"E\""
+},
+{
+"x": 81.52,
+"baseline": 661,
+"size": 7,
+"text": "earlier"
+},
+{
+"x": 112.85,
+"baseline": 661,
+"size": 7,
+"text": "application"
+},
+{
+"x": 158.2,
+"baseline": 661,
+"size": 7,
+"text": "or"
+},
+{
+"x": 176.31,
+"baseline": 661,
+"size": 7,
+"text": "patent"
+},
+{
+"x": 207.65,
+"baseline": 661,
+"size": 7,
+"text": "but"
+},
+{
+"x": 229.26,
+"baseline": 661,
+"size": 7,
+"text": "published"
+},
+{
+"x": 271.11,
+"baseline": 661,
+"size": 7,
+"text": "on"
+},
+{
+"x": 290.78,
+"baseline": 661,
+"size": 7,
+"text": "or"
+},
+{
+"x": 308,
+"baseline": 674,
+"size": 7,
+"text": "\"X\" document of particular relevance; the claimed"
+},
+{
+"x": 60,
+"baseline": 674,
+"size": 7,
+"text": "after the international filing date"
+},
+{
+"x": 331,
+"baseline": 687,
+"size": 7,
+"text": "invention cannot be considered novel"
+},
+{
+"x": 60,
+"baseline": 687,
+"size": 7,
+"text": "\"L\""
+},
+{
+"x": 78.22,
+"baseline": 687,
+"size": 7,
+"text": "document"
+},
+{
+"x": 118.32,
+"baseline": 687,
+"size": 7,
+"text": "which"
+},
+{
+"x": 145.57,
+"baseline": 687,
+"size": 7,
+"text": "may"
+},
+{
+"x": 168.15,
+"baseline": 687,
+"size": 7,
+"text": "throw"
+},
+{
+"x": 194.63,
+"baseline": 687,
+"size": 7,
+"text": "doubts"
+},
+{
+"x": 225.0,
+"baseline": 687,
+"size": 7,
+"text": "on"
+},
+{
+"x": 242.15,
+"baseline": 687,
+"size": 7,
+"text": "priority"
+},
+{
+"x": 272.51,
+"baseline": 687,
+"size": 7,
+"text": "claim(s)"
+},
+{
+"x": 308,
+"baseline": 700,
+"size": 7,
+"text": "\"Y\" document of particular relevance; the claimed"
+},
+{
+"x": 60,
+"baseline": 700,
+"size": 7,
+"text": "or"
+},
+{
+"x": 76.66,
+"baseline": 700,
+"size": 7,
+"text": "which"
+},
+{
+"x": 104.99,
+"baseline": 700,
+"size": 7,
+"text": "is"
+},
+{
+"x": 120.48,
+"baseline": 700,
+"size": 7,
+"text": "cited"
+},
+{
+"x": 145.7,
+"baseline": 700,
+"size": 7,
+"text": "to"
+},
+{
+"x": 161.98,
+"baseline": 700,
+"size": 7,
+"text": "establish"
+},
+{
+"x": 200.04,
+"baseline": 700,
+"size": 7,
+"text": "the"
+},
+{
+"x": 220.21,
+"baseline": 700,
+"size": 7,
+"text": "publication"
+},
+{
+"x": 264.1,
+"baseline": 700,
+"size": 7,
+"text": "date"
+},
+{
+"x": 288.16,
+"baseline": 700,
+"size": 7,
+"text": "of"
+},
+{
+"x": 331,
+"baseline": 713,
+"size": 7,
+"text": "invention cannot be considered to involve an"
+},
+{
+"x": 60,
+"baseline": 713,
+"size": 7,
+"text": "another citation or other special reason"
+},
+{
+"x": 308,
+"baseline": 726,
+"size": 7,
+"text": "\"&\" document member of the same patent family"
+},
+{
+"x": 60,
+"baseline": 726,
+"size": 7,
+"text": "\"P\""
+},
+{
+"x": 81.29,
+"baseline": 726,
+"size": 7,
+"text": "document"
+},
+{
+"x": 123.68,
+"baseline": 726,
+"size": 7,
+"text": "published"
+},
+{
+"x": 165.3,
+"baseline": 726,
+"size": 7,
+"text": "prior"
+},
+{
+"x": 190.95,
+"baseline": 726,
+"size": 7,
+"text": "to"
+},
+{
+"x": 208.44,
+"baseline": 726,
+"size": 7,
+"text": "the"
+},
+{
+"x": 229.83,
+"baseline": 726,
+"size": 7,
+"text": "international"
+},
+{
+"x": 279.61,
+"baseline": 726,
+"size": 7,
+"text": "filing"
+},
+{
+"x": 331,
+"baseline": 739,
+"size": 7,
+"text": "inventive step when combined"
+},
+{
+"x": 60,
+"baseline": 739,
+"size": 7,
+"text": "date but later than the priority date claimed"
+}
+],
+"ink": [
+{
+"x": 163.34,
+"baseline": 274,
+"size": 9,
+"text": "6"
+},
+{
+"x": 185.65,
+"baseline": 274,
+"size": 9,
+"text": "4"
+},
+{
+"x": 222.27,
+"baseline": 274,
+"size": 9,
+"text": "6"
+},
+{
+"x": 490,
+"baseline": 274,
+"size": 11,
+"text": "A"
+},
+{
+"x": 296.48,
+"baseline": 330,
+"size": 9,
+"text": ","
+},
+{
+"x": 257.01,
+"baseline": 350,
+"size": 9,
+"text": ","
+},
+{
+"x": 158.14,
+"baseline": 530,
+"size": 7,
+"text": "6"
+},
+{
+"x": 194.75,
+"baseline": 530,
+"size": 7,
+"text": "6"
+}
+],
+"rules": [
+{
+"dir": "h",
+"x0": 50,
+"y0": 80,
+"x1": 545,
+"y1": 80.0
+},
+{
+"dir": "h",
+"x0": 50,
+"y0": 110,
+"x1": 545,
+"y1": 110.0
+},
+{
+"dir": "h",
+"x0": 50,
+"y0": 250,
+"x1": 545,
+"y1": 250.0
+},
+{
+"dir": "h",
+"x0": 50,
+"y0": 390,
+"x1": 545,
+"y1": 390.0
+},
+{
+"dir": "h",
+"x0": 50,
+"y0": 430,
+"x1": 545,
+"y1": 430.0
+},
+{
+"dir": "h",
+"x0": 50,
+"y0": 500,
+"x1": 545,
+"y1": 500.0
+},
+{
+"dir": "h",
+"x0": 50,
+"y0": 620,
+"x1": 545,
+"y1": 620.0
+},
+{
+"dir": "h",
+"x0": 50,
+"y0": 760,
+"x1": 545,
+"y1": 760.0
+},
+{
+"dir": "h",
+"x0": 50,
+"y0": 560,
+"x1": 545,
+"y1": 564.32
+},
+{
+"dir": "v",
+"x0": 50,
+"y0": 80,
+"x1": 50,
+"y1": 760
+},
+{
+"dir": "v",
+"x0": 545,
+"y0": 80,
+"x1": 545,
+"y1": 760
+},
+{
+"dir": "v",
+"x0": 380,
+"y0": 80,
+"x1": 380,
+"y1": 110
+},
+{
+"dir": "v",
+"x0": 450,
+"y0": 110,
+"x1": 450,
+"y1": 390
+},
+{
+"dir": "v",
+"x0": 300,
+"y0": 500,
+"x1": 300,
+"y1": 620
+}
+],
+"boxes": [
+{
+"baseline": 99,
+"x": 60,
+"text": "INTERNATIONAL SEARCH REPORT",
+"glyphs": 0
+},
+{
+"baseline": 99,
+"x": 390,
+"text": "International application No.",
+"glyphs": 0
+},
+{
+"baseline": 134,
+"x": 60,
+"text": "JP 2003-244728 A (Mit subi shi Heavy Industries, Ltd.),",
+"glyphs": 0
+},
+{
+"baseline": 134,
+"x": 470,
+"text": "1-17",
+"glyphs": 0
+},
+{
+"baseline": 160,
+"x": 60,
+"text": "paragraphs [0023] to [0032]",
+"glyphs": 0
+},
+{
+"baseline": 274,
+"x": 60,
+"text": "Date of mailing: 2 0 1 ( 0 . 1 0 . 1 )",
+"glyphs": 3
+},
+{
+"baseline": 330,
+"x": 60,
+"text": "JP 2014-239384 A (Yahoo Japan Corp.)",
+"glyphs": 1
+},
+{
+"baseline": 350,
+"x": 60,
+"text": "paragraphs [0011] to [0025], 2003. 08. 29",
+"glyphs": 1
+},
+{
+"baseline": 368,
+"x": 60,
+"text": "paragraphs",
+"glyphs": 0
+},
+{
+"baseline": 368,
+"x": 300,
+"text": "[0011] to [0025]",
+"glyphs": 0
+},
+{
+"baseline": 382,
+"x": 60,
+"text": "* Special categories of cited documents:",
+"glyphs": 0
+},
+{
+"baseline": 412,
+"x": 78,
+"text": "Further documents are listed in the continuation of Box C.",
+"glyphs": 0
+},
+{
+"baseline": 412,
+"x": 300,
+"text": "[",
+"glyphs": 0
+},
+{
+"baseline": 412,
+"x": 318,
+"text": "See patent family annex.",
+"glyphs": 0
+},
+{
+"baseline": 445,
+"x": 60,
+"text": "Documentation searched other than minimum documentation",
+"glyphs": 0
+},
+{
+"baseline": 457,
+"x": 68.2,
+"text": "Jitsuyo Shinan Koho",
+"glyphs": 0
+},
+{
+"baseline": 457,
+"x": 234.5,
+"text": "1922-1996",
+"glyphs": 0
+},
+{
+"baseline": 457,
+"x": 299.5,
+"text": "Jitsuyo Shinan Toroku Koho",
+"glyphs": 0
+},
+{
+"baseline": 457,
+"x": 464.9,
+"text": "1996-2016",
+"glyphs": 0
+},
+{
+"baseline": 469,
+"x": 67.9,
+"text": "Kokai Jitsuyo Shinan Koho",
+"glyphs": 0
+},
+{
+"baseline": 469,
+"x": 234.5,
+"text": "1971-2016",
+"glyphs": 0
+},
+{
+"baseline": 469,
+"x": 299.0,
+"text": "Toroku Jitsuyo Shinan Koho",
+"glyphs": 0
+},
+{
+"baseline": 469,
+"x": 464.9,
+"text": "1994-2016",
+"glyphs": 0
+},
+{
+"baseline": 515,
+"x": 60,
+"text": "Date of the actual completion of the international search",
+"glyphs": 0
+},
+{
+"baseline": 530,
+"x": 60,
+"text": "2 7 September 2 0 1 ( 2 7 .09.1 )",
+"glyphs": 2
+},
+{
+"baseline": 575,
+"x": 60,
+"text": "Name and mailing address of the ISA/",
+"glyphs": 0
+},
+{
+"baseline": 575,
+"x": 310,
+"text": "Authorized officer",
+"glyphs": 0
+},
+{
+"baseline": 590,
+"x": 68,
+"text": "Japan Patent Office",
+"glyphs": 0
+},
+{
+"baseline": 602,
+"x": 68,
+"text": "3-4-3, Kasumigaseki, Chiyoda-ku, Tokyo",
+"glyphs": 0
+},
+{
+"baseline": 635,
+"x": 60,
+"text": "\"A\" document defining the general state of the art which",
+"glyphs": 0
+},
+{
+"baseline": 635,
+"x": 308,
+"text": "\"T\" later document published after the international",
+"glyphs": 0
+},
+{
+"baseline": 648,
+"x": 60,
+"text": "is not considered to be of particular relevance",
+"glyphs": 0
+},
+{
+"baseline": 648,
+"x": 331,
+"text": "filing date and not in conflict with the application",
+"glyphs": 0
+},
+{
+"baseline": 661,
+"x": 60,
+"text": "\"E\" earlier application or patent but published on or",
+"glyphs": 0
+},
+{
+"baseline": 661,
+"x": 331,
+"text": "but cited to understand the principle or theory",
+"glyphs": 0
+},
+{
+"baseline": 674,
+"x": 60,
+"text": "after the international filing date",
+"glyphs": 0
+},
+{
+"baseline": 674,
+"x": 308,
+"text": "\"X\" document of particular relevance; the claimed",
+"glyphs": 0
+},
+{
+"baseline": 687,
+"x": 60,
+"text": "\"L\" document which may throw doubts on priority claim(s)",
+"glyphs": 0
+},
+{
+"baseline": 687,
+"x": 331,
+"text": "invention cannot be considered novel",
+"glyphs": 0
+},
+{
+"baseline": 700,
+"x": 60,
+"text": "or which is cited to establish the publication date of",
+"glyphs": 0
+},
+{
+"baseline": 700,
+"x": 308,
+"text": "\"Y\" document of particular relevance; the claimed",
+"glyphs": 0
+},
+{
+"baseline": 713,
+"x": 60,
+"text": "another citation or other special reason",
+"glyphs": 0
+},
+{
+"baseline": 713,
+"x": 331,
+"text": "invention cannot be considered to involve an",
+"glyphs": 0
+},
+{
+"baseline": 726,
+"x": 60,
+"text": "\"P\" document published prior to the international filing",
+"glyphs": 0
+},
+{
+"baseline": 726,
+"x": 308,
+"text": "\"&\" document member of the same patent family",
+"glyphs": 0
+},
+{
+"baseline": 739,
+"x": 60,
+"text": "date but later than the priority date claimed",
+"glyphs": 0
+},
+{
+"baseline": 739,
+"x": 331,
+"text": "inventive step when combined",
+"glyphs": 0
+}
+]
+}

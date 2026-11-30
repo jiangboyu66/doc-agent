@@ -28,6 +28,16 @@ export interface ScanPiece {
   png: Buffer; pxW: number; pxH: number;
 }
 
+/**
+ * 线框里的一条直线（页面坐标，pt）：横线从左端 (x0, y0) 到右端 (x1, y1)，竖线从上端 (x0, y0) 到下端 (x1, y1)。
+ * 扫描略有倾斜时两端不在同一高度 / 同一横坐标，中间按直线取值（ruleYAt / ruleXAt）
+ */
+export interface FormRule { x0: number; y0: number; x1: number; y1: number }
+/** 横线在 x 处的纵坐标 */
+export const ruleYAt = (r: FormRule, x: number): number => (r.x1 === r.x0 ? r.y0 : r.y0 + ((r.y1 - r.y0) * (x - r.x0)) / (r.x1 - r.x0));
+/** 竖线在 y 处的横坐标 */
+export const ruleXAt = (r: FormRule, y: number): number => (r.y1 === r.y0 ? r.x0 : r.x0 + ((r.x1 - r.x0) * (y - r.y0)) / (r.y1 - r.y0));
+
 export interface ScanSplit {
   pieces: ScanPiece[];
   /** 细长的线（表格线、分隔线）：不保留，只记位置 */
@@ -53,12 +63,12 @@ export interface ScanSplit {
    * 表单页线框里的竖线（页面坐标，pt）：格与格的分界。调用方按它把一行文字分到各个格里：同一格里拉得很开的词仍是一句话
    * （OCR 文字层把 "(Mitsubishi   Heavy   Industries" 排得很开），不同格的字各自成框（2026-11-29 WO2017038541A1 检索报告）
    */
-  formRules?: Array<{ x: number; y0: number; y1: number }>;
+  formRules?: FormRule[];
   /**
    * 表单页线框里的横线（页面坐标，pt）：格的上下分界。调用方找"成列"的证据（上下几行的空隙对齐）时只在同一格里找：跨过横线拿
    * 下一格的字作证据，日期 "27 September 2016" 被下一格 "Japan Patent Office" 的词距切成两个框（2026-11-29 WO2017038541A1）
    */
-  formHRules?: Array<{ y: number; x0: number; x1: number }>;
+  formHRules?: FormRule[];
   /** 表单页留在格线图里的字形块（复选框、类别栏的 "A"、没能取出的符号）：文字框不能并过、伸过它们 */
   formMarks?: Array<{ x0: number; y0: number; x1: number; y1: number }>;
   /**
@@ -387,8 +397,9 @@ export function splitScan(gray: Gray, box: Box, texts: TextBox[], opts: { blocks
       for (const o of m) lifted[o.id] = 1;
     }
     // 竖线：线框和页上其他的框（右上角的"国际申请号"小框）都算
-    split.formRules = formRules(data, w, h, box, pieces.filter((p) => p.kind === "graphic"));
-    split.formHRules = formHRules(data, w, h, box, pieces.filter((p) => p.kind === "graphic"));
+    const graphics = pieces.filter((p) => p.kind === "graphic");
+    split.formRules = traceRules(data, w, h, box, graphics, "v", 14);
+    split.formHRules = traceRules(data, w, h, box, graphics, "h", 40);
     const marks: Box[] = [];
     for (const ids of words.values()) {
       const m = ids.map((i) => gl[i]);
@@ -417,75 +428,116 @@ export function splitScan(gray: Gray, box: Box, texts: TextBox[], opts: { blocks
 }
 
 /**
- * 表单页线框里的竖线：逐列找连续的墨迹，长度不短于 14 pt（比一个字高得多，字的竖笔不算），相邻几列（线宽）并成一条。
- * 只看线框（frames）范围内。返回页面坐标
+ * 表单页线框里的直线：横线（dir "h"）、竖线（dir "v"），只看线框（frames）范围内，返回页面坐标：
+ *   1. 沿线的方向逐行（竖线逐列）找墨迹段（灰度低于 192）：断开不超过 2 像素的接上，段的两端都是墨迹（接过的空白不算长度）；
+ *   2. 不短于 6 pt 的段，与相邻一两行里首尾相接、重叠或相隔不超过 2 像素的段连成一片——扫描略斜时一条线逐行错开，每行一段；
+ *   3. 一片里逐点量线宽（这一片在该处有几行墨迹），中位数超过 3 pt 的不是线（实心的块、徽标）；按片里每个墨迹像素用最小二乘
+ *      拟合一条直线（各段一样长、上下叠着的粗水平线，斜率为 0）；
+ *   4. 同一条直线上前后相隔不远的几片接成一条（比一个像素还细的线斜着扫描，跨行处有一小截颜色不够深）：后一片的起点落在前一片
+ *      的延长线上（差不超过 1.5 像素），相隔不超过两片中较短者的一半；
+ *   5. 两端之间不短于 minLenPt（横线 40 pt、竖线 14 pt），沿线至少四分之三有墨迹，其中最长的一片不短于 min(minLenPt, 20 pt)
+ *      （字的笔画再怎么排成一行，每一笔也没有这么长）。
+ * 原来逐行找整段、再把相邻行的段并在一起量总高：倾斜 0.5° 的线逐行错开，并起来"太粗"被丢掉，日期格的横线没了；收尾时把接过的
+ * 两个白像素也算进长度，38 pt 的线当成了 40 pt（2026-11-29 审查意见）
  */
-function formRules(data: ArrayLike<number>, w: number, h: number, box: Box, frames: Box[]): Array<{ x: number; y0: number; y1: number }> {
-  const bw = box.x1 - box.x0, bh = box.y1 - box.y0;
-  const px = (x: number) => Math.round(((x - box.x0) / bw) * w), py = (y: number) => Math.round(((y - box.y0) / bh) * h);
-  const minRun = Math.max(8, Math.round((14 / bh) * h));
-  const runs: Array<{ c: number; r0: number; r1: number }> = [];
+export function traceRules(data: ArrayLike<number>, w: number, h: number, box: Box, frames: Box[], dir: "h" | "v", minLenPt: number): FormRule[] {
+  const bw = box.x1 - box.x0, bh = box.y1 - box.y0, H = dir === "h";
+  // a：沿线方向的像素下标，c：垂直方向的像素下标
+  const ppA = H ? w / bw : h / bh, ppC = H ? h / bh : w / bw;
+  const nA = H ? w : h, nC = H ? h : w;
+  // 比一个像素还细的线落在两行之间时，两行都只有一半深：灰度 192 以下就算线上的墨迹（白纸 > 220；字和底纹另有线宽一关）
+  const ink = (a: number, c: number) => (H ? data[c * w + a] : data[a * w + c]) < 192;
+  const minSeg = Math.max(4, Math.round(6 * ppA)), minLen = Math.max(8, Math.round(minLenPt * ppA));
+  const longest = Math.max(4, Math.round(Math.min(minLenPt, 20) * ppA)), maxThick = Math.max(3, Math.round(3 * ppC)), bridge = 2;
+  // 1. 墨迹段
+  type Seg = { c: number; a0: number; a1: number; id: number };
+  const segs: Seg[] = [], seen = new Set<string>();
   for (const f of frames) {
-    const c0 = Math.max(0, px(f.x0) - 2), c1 = Math.min(w - 1, px(f.x1) + 2), r0 = Math.max(0, py(f.y0) - 2), r1 = Math.min(h - 1, py(f.y1) + 2);
+    const fa0 = H ? f.x0 : f.y0, fa1 = H ? f.x1 : f.y1, fc0 = H ? f.y0 : f.x0, fc1 = H ? f.y1 : f.x1;
+    const toA = (v: number) => Math.round(((v - (H ? box.x0 : box.y0)) / (H ? bw : bh)) * nA), toC = (v: number) => Math.round(((v - (H ? box.y0 : box.x0)) / (H ? bh : bw)) * nC);
+    const a0 = Math.max(0, toA(fa0) - 2), a1 = Math.min(nA - 1, toA(fa1) + 2), c0 = Math.max(0, toC(fc0) - 2), c1 = Math.min(nC - 1, toC(fc1) + 2);
     for (let c = c0; c <= c1; c++) {
-      let start = -1, gapLeft = 0;
-      for (let r = r0; r <= r1 + 1; r++) {
-        const dark = r <= r1 && data[r * w + c] < 128;
-        if (dark) { if (start < 0) start = r; gapLeft = 2; continue; }
-        // 扫描的线偶尔断一两个像素：允许 2 像素的缺口
-        if (start >= 0 && gapLeft > 0 && r <= r1) { gapLeft--; continue; }
-        if (start >= 0) { if (r - start >= minRun) runs.push({ c, r0: start, r1: r - 1 }); start = -1; }
+      let start = -1, last = -1;
+      const close = () => {
+        if (start >= 0 && last - start + 1 >= minSeg) {
+          const key = `${c}:${start}:${last}`;
+          if (!seen.has(key)) { seen.add(key); segs.push({ c, a0: start, a1: last, id: segs.length }); }
+        }
+        start = -1;
+      };
+      for (let a = a0; a <= a1; a++) {
+        if (ink(a, c)) { if (start < 0) start = a; last = a; }
+        else if (start >= 0 && a - last > bridge) close();
+      }
+      close();
+    }
+  }
+  // 2. 相邻一两行里相接的段连成片
+  const parent = segs.map((s) => s.id);
+  const find = (i: number): number => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
+  const byC = new Map<number, Seg[]>();
+  for (const s of segs) { const l = byC.get(s.c); if (l) l.push(s); else byC.set(s.c, [s]); }
+  for (const s of segs) {
+    for (const dc of [1, 2]) {
+      for (const t of byC.get(s.c - dc) ?? []) {
+        if (t.a0 <= s.a1 + bridge + 1 && s.a0 <= t.a1 + bridge + 1) { const x = find(s.id), y = find(t.id); if (x !== y) parent[x] = y; }
       }
     }
   }
-  // 相邻列、纵向重叠的并成一条线
-  runs.sort((a, b) => a.c - b.c || a.r0 - b.r0);
-  const lines: Array<{ c0: number; c1: number; r0: number; r1: number }> = [];
-  for (const rn of runs) {
-    const l = lines.find((o) => rn.c - o.c1 <= 1 && rn.r0 <= o.r1 && rn.r1 >= o.r0);
-    if (l) { l.c1 = Math.max(l.c1, rn.c); l.r0 = Math.min(l.r0, rn.r0); l.r1 = Math.max(l.r1, rn.r1); }
-    else lines.push({ c0: rn.c, c1: rn.c, r0: rn.r0, r1: rn.r1 });
-  }
-  const maxW = Math.max(3, Math.round((3 / bw) * w));
-  return lines.filter((l) => l.c1 - l.c0 + 1 <= maxW).map((l) => ({
-    x: box.x0 + (((l.c0 + l.c1 + 1) / 2) / w) * bw, y0: box.y0 + (l.r0 / h) * bh, y1: box.y0 + ((l.r1 + 1) / h) * bh,
-  }));
-}
-
-/**
- * 表单页线框里的横线：逐行找连续的墨迹，长度不短于 40 pt（比一个词长得多：字的横笔、短的下划线不算），扫描的线偶尔断一两个
- * 像素也接上；上下相邻几行（线宽）、横向重叠的并成一条，粗过 3 pt 的（实心的块、徽标）不算线。只看线框（frames）范围内。
- * 返回页面坐标
- */
-function formHRules(data: ArrayLike<number>, w: number, h: number, box: Box, frames: Box[]): Array<{ y: number; x0: number; x1: number }> {
-  const bw = box.x1 - box.x0, bh = box.y1 - box.y0;
-  const px = (x: number) => Math.round(((x - box.x0) / bw) * w), py = (y: number) => Math.round(((y - box.y0) / bh) * h);
-  const minRun = Math.max(16, Math.round((40 / bw) * w));
-  const runs: Array<{ r: number; c0: number; c1: number }> = [];
-  for (const f of frames) {
-    const c0 = Math.max(0, px(f.x0) - 2), c1 = Math.min(w - 1, px(f.x1) + 2), r0 = Math.max(0, py(f.y0) - 2), r1 = Math.min(h - 1, py(f.y1) + 2);
-    for (let r = r0; r <= r1; r++) {
-      let start = -1, gapLeft = 0;
-      for (let c = c0; c <= c1 + 1; c++) {
-        const dark = c <= c1 && data[r * w + c] < 128;
-        if (dark) { if (start < 0) start = c; gapLeft = 2; continue; }
-        if (start >= 0 && gapLeft > 0 && c <= c1) { gapLeft--; continue; }
-        if (start >= 0) { if (c - start >= minRun) runs.push({ r, c0: start, c1: c - 1 }); start = -1; }
-      }
+  const groups = new Map<number, Seg[]>();
+  for (const s of segs) { const r = find(s.id); const l = groups.get(r); if (l) l.push(s); else groups.set(r, [s]); }
+  // 3. 细的片，拟合直线 c = p + q·a（像素中心）
+  type Piece = { segs: Seg[]; a0: number; a1: number; p: number; q: number; cover: number; longest: number };
+  // 按段里每个像素（中心）求最小二乘，坐标先减去中点免得相消；整条线一样长的几段（粗线）斜率为 0
+  const fit = (ss: Seg[]) => {
+    let lo = Infinity, hi = -Infinity;
+    for (const s of ss) { lo = Math.min(lo, s.a0); hi = Math.max(hi, s.a1); }
+    const ref = (lo + hi + 1) / 2;
+    let sw = 0, su = 0, sc = 0, suu = 0, suc = 0;
+    for (const s of ss) {
+      const n = s.a1 - s.a0 + 1, m0 = s.a0 + 0.5 - ref, cm = s.c + 0.5;
+      const sumU = n * m0 + (n * (n - 1)) / 2, sumUU = n * m0 * m0 + m0 * n * (n - 1) + ((n - 1) * n * (2 * n - 1)) / 6;
+      sw += n; su += sumU; sc += n * cm; suu += sumUU; suc += cm * sumU;
     }
+    const d = sw * suu - su * su, q = d > 1e-9 * sw * sw ? (sw * suc - su * sc) / d : 0;
+    return { p: (sc - q * su) / sw - q * ref, q };
+  };
+  const pieces: Piece[] = [];
+  for (const ss of groups.values()) {
+    const a0 = Math.min(...ss.map((s) => s.a0)), a1 = Math.max(...ss.map((s) => s.a1));
+    const diff = new Int32Array(a1 - a0 + 2);
+    for (const s of ss) { diff[s.a0 - a0]++; diff[s.a1 - a0 + 1]--; }
+    const thick: number[] = [];
+    for (let i = 0, run = 0; i <= a1 - a0; i++) { run += diff[i]; if (run > 0) thick.push(run); }
+    thick.sort((x, y) => x - y);
+    if (thick[Math.floor(thick.length / 2)] > maxThick) continue;
+    pieces.push({ segs: ss, a0, a1, ...fit(ss), cover: thick.length, longest: a1 - a0 + 1 });
   }
-  // 上下相邻、横向重叠的并成一条线（框套着框时同一段线扫到两次，也并在一起）
-  runs.sort((a, b) => a.r - b.r || a.c0 - b.c0);
-  const lines: Array<{ r0: number; r1: number; c0: number; c1: number }> = [];
-  for (const rn of runs) {
-    const l = lines.find((o) => rn.r - o.r1 <= 1 && rn.c0 <= o.c1 && rn.c1 >= o.c0);
-    if (l) { l.r1 = Math.max(l.r1, rn.r); l.c0 = Math.min(l.c0, rn.c0); l.c1 = Math.max(l.c1, rn.c1); }
-    else lines.push({ r0: rn.r, r1: rn.r, c0: rn.c0, c1: rn.c1 });
+  // 4. 同一条直线上的几片接起来
+  pieces.sort((x, y) => x.a0 - y.a0);
+  const lines: Piece[] = [];
+  for (const pc of pieces) {
+    const at = (l: Piece, a: number) => l.p + l.q * a;
+    const prev = lines.find((l) => {
+      const gap = pc.a0 - l.a1 - 1;
+      if (gap < 0 || gap > Math.max(bridge, 0.5 * Math.min(l.a1 - l.a0 + 1, pc.a1 - pc.a0 + 1))) return false;
+      return Math.abs(at(l, pc.a0 + 0.5) - at(pc, pc.a0 + 0.5)) <= 1.5 && Math.abs(at(l, l.a1 + 0.5) - at(pc, l.a1 + 0.5)) <= 1.5;
+    });
+    if (prev) {
+      prev.segs = prev.segs.concat(pc.segs); prev.a1 = pc.a1; prev.cover += pc.cover; prev.longest = Math.max(prev.longest, pc.longest);
+      Object.assign(prev, fit(prev.segs));
+    } else lines.push({ ...pc });
   }
-  const maxH = Math.max(3, Math.round((3 / bh) * h));
-  return lines.filter((l) => l.r1 - l.r0 + 1 <= maxH).map((l) => ({
-    y: box.y0 + (((l.r0 + l.r1 + 1) / 2) / h) * bh, x0: box.x0 + (l.c0 / w) * bw, x1: box.x0 + ((l.c1 + 1) / w) * bw,
-  }));
+  // 5. 够长、够满
+  const out: FormRule[] = [];
+  for (const l of lines) {
+    const len = l.a1 - l.a0 + 1;
+    if (len < minLen || l.cover < 0.75 * len || l.longest < longest) continue;
+    const ca = l.p + l.q * (l.a0 + 0.5), cb = l.p + l.q * (l.a1 + 0.5);
+    if (H) out.push({ x0: box.x0 + (l.a0 / w) * bw, y0: box.y0 + (ca / h) * bh, x1: box.x0 + ((l.a1 + 1) / w) * bw, y1: box.y0 + (cb / h) * bh });
+    else out.push({ x0: box.x0 + (ca / w) * bw, y0: box.y0 + (l.a0 / h) * bh, x1: box.x0 + (cb / w) * bw, y1: box.y0 + ((l.a1 + 1) / h) * bh });
+  }
+  return out;
 }
 
 /**

@@ -20,8 +20,19 @@
 - 两栏的类别说明（左栏 "A" "E" "L" "P"、右栏 "T" "X" "Y" "&"）左栏的字排到了栏边，与右栏只隔两个字宽：
   左右两栏的两条说明并进一个框。
 应当：成列的证据只在同一格里找（横线是格的上下分界）；两边都对齐的列间距、与已切开的列间距同一处起的空隙都切开；
-同一格里上下接连几行都空着的栏间空白，每行在这里都切开。"""
+同一格里上下接连几行都空着的栏间空白，每行在这里都切开。
+
+审查（pdf2word 1.2.3 之后，2026-11-29）：
+- 末列的年份 "1996-2016" / "1994-2016" 跟在文献名称后面，没有在原位独立成框；
+- 线框里的横线扫斜一点（0.5°）就测不出来。
+应当：成列的数据（同一位置、同样格式的年份）前后都是栏界，资料每行四框；日期格下面那条横线画斜 0.5°，仍测得出。
+
+标准答案写在 scan-form.truth.json：文字层的每个词、只在图里的字、画进图里的每条线、每个文本框（基线、左端、框里的字、放回的
+字形数），以及 PDF 的 sha256。测试按它逐框核对，不拿转换结果当答案。"""
+import hashlib
 import io
+import json
+import os
 import sys
 
 from PIL import Image, ImageDraw, ImageFont
@@ -43,10 +54,14 @@ c.setCreator("doc-agent test fixture")
 im = Image.new("L", (PW, PH), 255)
 dr = ImageDraw.Draw(im)
 TEXT = []  # (x, 基线, 字号, 内容)
+RULES = []  # 画进格线图的线：{"dir": "h"/"v", "x0", "y0", "x1", "y1"}（PDF 点，自上而下）
+INK = []  # 只在扫描图里的字：(x, 基线, 字号, 内容)
+EXPECT = []  # 标准答案：每个文本框 (基线, 左端 x, 框里的字, 框里放回的字形数)
 
 
 def ink(x, y, s, size):
     """只在扫描图里的字：x 左边，y 基线（PDF 点，自上而下）"""
+    INK.append((x, y, size, s))
     dr.text((x * K, y * K), s, fill=0, font=ImageFont.truetype(SANS, round(size * K)), anchor="ls")
     return x + pdfmetrics.stringWidth(s, "Helvetica", size)
 
@@ -57,17 +72,26 @@ def word(x, y, s, size=9):
     return x + pdfmetrics.stringWidth(s, "Helvetica", size)
 
 
-def hline(y, x0=50, x1=545):
-    dr.line([x0 * K, y * K, x1 * K, y * K], fill=0, width=3)
+def hline(y, x0=50, x1=545, dy=0.0):
+    RULES.append({"dir": "h", "x0": x0, "y0": y, "x1": x1, "y1": round(y + dy, 2)})
+    dr.line([x0 * K, y * K, x1 * K, (y + dy) * K], fill=0, width=3)
 
 
 def vline(x, y0, y1):
+    RULES.append({"dir": "v", "x0": x, "y0": y0, "x1": x, "y1": y1})
     dr.line([x * K, y0 * K, x * K, y1 * K], fill=0, width=3)
 
 
+def expect(y, x, text, glyphs=0):
+    """标准答案的一个文本框：基线 y、左端 x、框里的字（不含放回的字形）、放回的字形数"""
+    EXPECT.append({"baseline": y, "x": round(x, 2), "text": text, "glyphs": glyphs})
+
+
 # 线框（占页面高的一半，这样才是表单页）：外框、横线；第 1 行右边一个小框（国际申请号），第 2–3 行右边一栏（相关的权利要求）
-for y in (80, 110, 250, 390, 430, 500, 560, 620, 760):
+for y in (80, 110, 250, 390, 430, 500, 620, 760):
     hline(y)
+# 日期格与地址格之间的横线扫斜了 0.5°（右端低 4.3 pt）：仍是一条横线
+hline(560, dy=(545 - 50) * 0.0087268677)
 vline(50, 80, 760)
 vline(545, 80, 760)
 vline(380, 80, 110)
@@ -123,8 +147,9 @@ word(318, 412, "See patent family annex.", 8)
 # 第 5 行：成列的资料，按原件的位置逐词摆放（JPO 把词排得很开，一般词距 18–24 pt；列间距 29–32 pt，只比它宽三四成）。
 # 两行的年份一样宽、右边一列左对齐：年份后的空隙两边都对齐；第二行 "Koho" 与年份之间的空隙与第一行的列间距同一处止
 word(60, 445, "Documentation searched other than minimum documentation", 7)
-for y, words in ((457, ((68.2, "Jitsuyo"), (114.2, "Shinan"), (154.3, "Koho"), (234.5, "1922-1996"), (299.5, "Jitsuyo"), (345.6, "Shinan"), (385.4, "Toroku"), (426.0, "Koho"), (464.9, "1996-2016"))),
-                 (469, ((67.9, "Kokai"), (102.7, "Jitsuyo"), (148.8, "Shinan"), (188.9, "Koho"), (234.5, "1971-2016"), (299.0, "Toroku"), (339.8, "Jitsuyo"), (385.9, "Shinan"), (426.0, "Koho"), (464.9, "1994-2016")))):
+DOCS = ((457, ((68.2, "Jitsuyo"), (114.2, "Shinan"), (154.3, "Koho"), (234.5, "1922-1996"), (299.5, "Jitsuyo"), (345.6, "Shinan"), (385.4, "Toroku"), (426.0, "Koho"), (464.9, "1996-2016"))),
+                 (469, ((67.9, "Kokai"), (102.7, "Jitsuyo"), (148.8, "Shinan"), (188.9, "Koho"), (234.5, "1971-2016"), (299.0, "Toroku"), (339.8, "Jitsuyo"), (385.9, "Shinan"), (426.0, "Koho"), (464.9, "1994-2016"))))
+for y, words in DOCS:
     for x, s in words:
         word(x, y, s, 7)
 
@@ -183,6 +208,41 @@ for i, (left, right) in enumerate(legend):
     else:
         word(60, y, left, 7)
 
+# 标准答案（按版面本来的格算，不看转换结果）：同一格里的字一个框；格与格之间（竖线、复选框、成列资料的列、两栏说明的栏）才分框；
+# 只在图里的数字、逗号放回所在的框（类别栏的 "A"、复选框留在格线图里，不成框）
+expect(99, 60, "INTERNATIONAL SEARCH REPORT")
+expect(99, 390, "International application No.")
+expect(134, 60, "JP 2003-244728 A (Mit subi shi Heavy Industries, Ltd.),")
+expect(134, 470, "1-17")
+expect(160, 60, "paragraphs [0023] to [0032]")
+expect(274, 60, "Date of mailing: 2 0 1 ( 0 . 1 0 . 1 )", 3)
+expect(330, 60, "JP 2014-239384 A (Yahoo Japan Corp.)", 1)
+expect(350, 60, "paragraphs [0011] to [0025], 2003. 08. 29", 1)
+expect(368, 60, "paragraphs")
+expect(368, 300, "[0011] to [0025]")
+expect(382, 60, "* Special categories of cited documents:")
+expect(412, 78, "Further documents are listed in the continuation of Box C.")
+expect(412, 300, "[")
+expect(412, 318, "See patent family annex.")
+expect(445, 60, "Documentation searched other than minimum documentation")
+# 成列的资料：四列（文献名称、年份、文献名称、年份），按列起点分
+for y, words in DOCS:
+    cols = {}
+    for x, t in words:
+        cols.setdefault(sum(x >= b for b in (230, 290, 460)), []).append((x, t))
+    for col in sorted(cols):
+        expect(y, cols[col][0][0], " ".join(t for _, t in cols[col]))
+expect(515, 60, "Date of the actual completion of the international search")
+expect(530, 60, "2 7 September 2 0 1 ( 2 7 .09.1 )", 2)
+expect(575, 60, "Name and mailing address of the ISA/")
+expect(575, 310, "Authorized officer")
+expect(590, 68, "Japan Patent Office")
+expect(602, 68, "3-4-3, Kasumigaseki, Chiyoda-ku, Tokyo")
+# 两栏的类别说明：每行左右两框，右栏的条目从 308 起、续行从 331 起
+for i, (left, right) in enumerate(legend):
+    expect(635 + 13 * i, 60, left)
+    expect(635 + 13 * i, 308 if right.startswith('"') else 331, right)
+
 buf = io.BytesIO()
 im.save(buf, "PNG")
 buf.seek(0)
@@ -209,5 +269,15 @@ for pg in writer.pages:
                            ("/ColorSpace", NameObject("/DeviceGray")), ("/BitsPerComponent", NumberObject(1))):
             new[NameObject(key)] = value
         images[NameObject(name)] = writer._add_object(new.flate_encode())
+pdf = io.BytesIO()
+writer.write(pdf)
 with open(out, "wb") as f:
-    writer.write(f)
+    f.write(pdf.getvalue())
+# 标准答案与 PDF 一起写出；sha256 把两者绑在一起（改了脚本，两样都要重新生成）
+truth = {"pdf": os.path.basename(out), "sha256": hashlib.sha256(pdf.getvalue()).hexdigest(), "page": [W, H],
+         "text": [{"x": round(x, 2), "baseline": y, "size": size, "text": t} for x, y, size, t in TEXT],
+         "ink": [{"x": round(x, 2), "baseline": y, "size": size, "text": t} for x, y, size, t in INK],
+         "rules": RULES, "boxes": EXPECT}
+with open(os.path.splitext(out)[0] + ".truth.json", "w", encoding="utf-8") as f:
+    json.dump(truth, f, ensure_ascii=False, indent=0)
+    f.write("\n")
