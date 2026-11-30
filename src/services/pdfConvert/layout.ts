@@ -112,6 +112,15 @@ export interface Cell {
   shade?: string;
   vAlign: "top" | "center" | "bottom";
   blocks: Para[];
+  /**
+   * 格内文字在原 PDF 上的位置（页面坐标，pt）：首行左端、首末行基线、行数、字号。只在排版阶段使用（判断无框线表格里
+   * 只有第一格有字的行是不是上一行名称的折行），不写进 Word
+   */
+  geo?: {
+    x0: number; firstBase: number; lastBase: number; lines: number; size: number;
+    /** 末行右端、各行右端的最大值、首行第一个词的宽度（判断下一行的第一个词放不放得进上一行） */
+    lastX1: number; maxX1: number; firstWord: number;
+  };
 }
 
 export interface Table {
@@ -415,6 +424,8 @@ interface TableDraft {
   xs: number[]; ys: number[];
   hs: HSeg[]; vs: VSeg[];
   spans: Span[];
+  /** 没有框线、由清单改写的表（释义表、“标签：值”清单）：左右界是文字的边界加上单元格边距 */
+  borderless?: boolean;
 }
 
 function cluster(values: number[], tol: number): number[] {
@@ -570,8 +581,19 @@ function detectRuledTables(page: PageModel, used: Set<Seg>, taken: Set<Span>): T
     // 行
     const lines = buildLines(spans);
     const rows: Line[][] = [];
+    // 第一列没有字的行一般是上一行某一格的续行；但上一行那一格是数字、这一行是文字时，是新的一行（股权表“Subtotal
+    // 9,101,036”下面居中的分组表头“No. of Series A Preferred Shares”，2026-12-01 认购协议附表 I-C：并进去以后小计的
+    // 数量与下一组的表头挤在一格）。数字下面的“(3.2)”这类标准误仍是续行
+    const NUMERIC = /^[(（]?[-–+]?[\d.,%‰$€£¥]+[)）]?$/;
+    const cellText = (row: Line[], c: number) => row.flatMap((l) => l.spans.filter((sp) => colOf(sp) === c)).map((sp) => sp.text.trim()).join(" ").trim();
+    const newRowUnderNumber = (row: Line[], l: Line) => {
+      const cols = [...new Set(l.spans.map(colOf))];
+      const text = l.spans.map((sp) => sp.text).join(" ").trim();
+      return /[A-Za-z\u4e00-\u9fff]{2,}/.test(text) && !NUMERIC.test(text) &&
+        cols.some((c) => NUMERIC.test(cellText(row, c).split(/\s+/).pop() ?? ""));
+    };
     for (const l of lines) {
-      if (!rows.length || l.spans.some((sp) => colOf(sp) === 0)) rows.push([l]);
+      if (!rows.length || l.spans.some((sp) => colOf(sp) === 0) || newRowUnderNumber(rows[rows.length - 1], l)) rows.push([l]);
       else rows[rows.length - 1].push(l);
     }
     if (rows.length < 2) continue;
@@ -872,7 +894,8 @@ function detectDefinitionList(page: PageModel, taken: Set<Span>, docGutterX?: nu
     const out: Piece[] = [];
     for (const sp of [...l.spans].sort((a, b) => a.x0 - b.x0)) {
       const last = out[out.length - 1];
-      if (last && sp.x0 - last.x1 < Math.max(8, 1.5 * sp.size)) {
+      // 单独的冒号与它后面的值隔得稍远（附表 I-C：冒号 229–232 pt，值 250.5 pt 起排）也连成一块，块从值起算
+      if (last && (sp.x0 - last.x1 < Math.max(8, 1.5 * sp.size) || (last.colon && last.spans.length === 1 && sp.x0 - last.x1 < 3 * sp.size))) {
         last.spans.push(sp); last.x1 = Math.max(last.x1, sp.x1); last.top = Math.min(last.top, sp.top); last.bottom = Math.max(last.bottom, sp.bottom);
         if (last.colon && last.spans.length === 2) last.x0 = sp.x0;
       } else out.push({ spans: [sp], x0: sp.x0, x1: sp.x1, top: sp.top, bottom: sp.bottom, ...(isColon(sp) ? { colon: sp } : {}) });
@@ -895,28 +918,77 @@ function detectDefinitionList(page: PageModel, taken: Set<Span>, docGutterX?: nu
   if (!ranked.length || ranked[0][1] < 6) return [];
   const B = ranked[0][0];
   const atB = (x: number) => Math.abs(x - B) <= 2;
-  // 左栏起点：右栏起点左侧最常见的块起点
+  // 右栏起点定下来之后重新切块（2026-11-30 认购协议释义表，两条释义被拆出表格、一句话断成两段翻译）：
+  //   - 词条长、与释义只隔不到 1.5 个字宽（“Golden Apple Project” 止于 224 pt，释义 240 pt 起排）时两块连成了一块：
+  //     在右栏起点处切开；
+  //   - 两端对齐的释义行字距被拉大（“inventions,    discoveries,    improvements,”）时一行释义断成几块：
+  //     右栏起点之后的各块并成一块。
+  const regroup = (ps: Piece[]): Piece[] => {
+    const cut: Piece[] = [];
+    for (const p of ps) {
+      const k = p.colon ? -1 : p.spans.findIndex((sp, n) => n > 0 && atB(sp.x0) && sp.x0 - p.spans[n - 1].x1 >= 0.5 * sp.size);
+      if (k < 0) { cut.push(p); continue; }
+      for (const part of [p.spans.slice(0, k), p.spans.slice(k)]) {
+        cut.push({ spans: part, x0: part[0].x0, x1: Math.max(...part.map((sp) => sp.x1)), top: Math.min(...part.map((sp) => sp.top)), bottom: Math.max(...part.map((sp) => sp.bottom)) });
+      }
+    }
+    const out: Piece[] = [];
+    for (const p of cut) {
+      const last = out[out.length - 1];
+      if (last && atB(last.x0) && !p.colon && p.x0 > last.x1 && p.x0 - last.x1 <= Math.max(4 * p.spans[0].size, 0.12 * W)) {
+        last.spans.push(...p.spans); last.x1 = Math.max(last.x1, p.x1); last.top = Math.min(last.top, p.top); last.bottom = Math.max(last.bottom, p.bottom);
+      } else out.push(p);
+    }
+    return out;
+  };
+  const rowsOf = split.map(({ l, ps }) => ({ l, ps: regroup(ps) }));
+  // 词条前另有一列编号（附表 I-C 公司详情：“1.  Name  :  NIT Education Group Limited”，2026-11-30 认购协议）：编号不算词条，
+  // 另成一列；不认的话这样的行有三块，整张清单写不成表，标签一栏、值一栏分成两栏排，值都堆在最后一项下面
+  const numText = (p: Piece) => p.spans.map((sp) => sp.text).join("").trim();
+  const isNum = (p: Piece) => /^\(?(?:\d{1,3}|[a-z]{1,2}|[ivxlc]{1,5})[.)]$/i.test(numText(p));
+  // 左栏起点：右栏起点左侧最常见的块起点（编号块不算）
   const lstarts = new Map<number, number>();
-  for (const { ps } of split) for (const p of ps) if (p.x1 < B - 6) lstarts.set(Math.round(p.x0), (lstarts.get(Math.round(p.x0)) ?? 0) + 1);
+  for (const { ps } of rowsOf) for (const p of ps) if (p.x1 < B - 6 && !isNum(p)) lstarts.set(Math.round(p.x0), (lstarts.get(Math.round(p.x0)) ?? 0) + 1);
   const lranked = [...lstarts.entries()].sort((a, b) => b[1] - a[1]);
   if (!lranked.length) return [];
   const A = lranked[0][0];
   const atA = (x: number) => Math.abs(x - A) <= 3;
+  // 编号与词条只隔一个多字宽、连成了一块（“10.Registered Agent”）：在词条起点处切开
+  for (const r of rowsOf) {
+    r.ps = r.ps.flatMap((p) => {
+      const k = p.spans.findIndex((sp, n) => n > 0 && atA(sp.x0) && sp.x0 - p.spans[n - 1].x1 >= 0.3 * sp.size);
+      if (k < 0 || !/^\(?(?:\d{1,3}|[a-z]{1,2}|[ivxlc]{1,5})[.)]$/i.test(p.spans.slice(0, k).map((sp) => sp.text).join("").trim())) return [p];
+      return [p.spans.slice(0, k), p.spans.slice(k)].map((part) => ({ spans: part, x0: part[0].x0, x1: Math.max(...part.map((sp) => sp.x1)),
+        top: Math.min(...part.map((sp) => sp.top)), bottom: Math.max(...part.map((sp) => sp.bottom)) }));
+    });
+  }
+  // 冒号与值在文字层里是一段（“:P.O. Box, Walker House …”）时，右栏起点是冒号，值的续行从冒号后的值起排（再往右一二十 pt）：
+  // 续行的起点也算右栏
+  const colonLed = rowsOf.flatMap(({ ps }) => ps.filter((p) => atB(p.x0) && /^[:：]/.test(p.spans[0].text.trim())));
+  let B2: number | undefined;
+  if (colonLed.length >= 4) {
+    const next = new Map<number, number>();
+    for (const { ps } of rowsOf) if (ps.length === 1 && ps[0].x0 > B + 2 && ps[0].x0 < B + 40) next.set(Math.round(ps[0].x0), (next.get(Math.round(ps[0].x0)) ?? 0) + 1);
+    const top = [...next.entries()].sort((a, b) => b[1] - a[1])[0];
+    if (top && top[1] >= 2) B2 = top[0];
+  }
+  const atRight = (x: number) => atB(x) || (B2 !== undefined && Math.abs(x - B2) <= 2);
   // 每行：左块（起于 A、止于右栏之前）、右块（起于 B），二者至少有一个，别无他块
-  type Row = { l: Line; L?: Piece; R?: Piece };
+  type Row = { l: Line; L?: Piece; R?: Piece; N?: Piece };
   const rowOf = ({ l, ps }: { l: Line; ps: Piece[] }): Row | null => {
-    if (!ps.length || ps.length > 2) return null;
-    const L = ps.find((p) => atA(p.x0) && p.x1 < B - 6), R = ps.find((p) => atB(p.x0));
-    if ((L ? 1 : 0) + (R ? 1 : 0) !== ps.length) return null;
-    return { l, L, R };
+    if (!ps.length || ps.length > 3) return null;
+    const L = ps.find((p) => atA(p.x0) && p.x1 < B - 6), R = ps.find((p) => atRight(p.x0));
+    const N = ps.find((p) => p !== L && isNum(p) && p.x1 < A - 4);
+    if ((L ? 1 : 0) + (R ? 1 : 0) + (N ? 1 : 0) !== ps.length || (N && !L)) return null;
+    return { l, L, R, ...(N ? { N } : {}) };
   };
   const out: TableDraft[] = [];
   let i = 0;
-  while (i < split.length) {
+  while (i < rowsOf.length) {
     const run: Row[] = [];
     let j = i;
-    for (; j < split.length; j++) {
-      const r = rowOf(split[j]);
+    for (; j < rowsOf.length; j++) {
+      const r = rowOf(rowsOf[j]);
       if (!r) break;
       // 行距过大（另起一块内容）也结束
       if (run.length && r.l.top - run[run.length - 1].l.bottom > 3 * r.l.size) break;
@@ -944,8 +1016,12 @@ function detectDefinitionList(page: PageModel, taken: Set<Span>, docGutterX?: nu
     const quoted = (p: Piece, prev: Piece) => /^[“"「『]/.test(text(p)) && /[”"」』]$/.test(text(prev));
     // 有冒号列时，带冒号的行就是一个条目的第一行（项目名称折行时续行没有冒号，行距也一样）
     // 索引：右栏有出处的每一行就是一条（一行一条，行距都相同）
+    // 有编号列时，带编号的行就是一个条目的第一行（单倍行距的清单，条目之间没有段距）
+    const numbered1 = run.filter((r) => r.N && r.L);
     const ls = isIndex
       ? left.filter((p) => right.some((q) => Math.abs(q.top - p.top) <= 1.5))
+      : numbered1.length >= 4
+      ? numbered1.map((r) => r.L!)
       : colonCol
       ? withL.filter((r) => r.R!.colon).map((r) => r.L!)
       : left.filter((p, k) => k === 0 || p.top - left[k - 1].top > 1.12 * lineH + 0.5 || quoted(p, left[k - 1]));
@@ -959,7 +1035,8 @@ function detectDefinitionList(page: PageModel, taken: Set<Span>, docGutterX?: nu
     const spans = rows.flatMap((r) => r.l.spans);
     const x0 = Math.min(...spans.map((sp) => sp.x0)) - CELL_MARGIN, x1 = Math.max(...spans.map((sp) => sp.x1)) + CELL_MARGIN;
     const cx0 = colonCol ? Math.min(...colons.map((c) => c.x0)) : B, cx1 = colonCol ? Math.max(...colons.map((c) => c.x1)) : B;
-    const leftX1 = Math.max(...left.map((p) => p.x1));
+    // 词条栏的右界不算挤到词条后面的冒号（“Registered Shareholders :”）：否则冒号栏的左界被推到冒号上，别的行的冒号落进词条栏
+    const leftX1 = Math.max(...left.map((p) => Math.max(...p.spans.filter((sp) => !isColon(sp)).map((sp) => sp.x1), p.x0)));
     const sameCols = listCols.some((c) => Math.abs(c.A - A) <= 3 && Math.abs(c.B - B) <= 2);
     const cut = cuts.some((x) => x >= leftX1 - 1 && x <= cx0 + 1);
     const wraps = rows.length > aligned.length;
@@ -976,10 +1053,13 @@ function detectDefinitionList(page: PageModel, taken: Set<Span>, docGutterX?: nu
       ys.push((lastBottom + Math.min(p.top, ...rows.filter((r) => Math.abs(r.l.top - p.top) <= 1.5).map((r) => r.l.top))) / 2);
     }
     ys.push(y1);
-    const xs = colonCol ? [x0, gx, (cx1 + B) / 2, x1] : [x0, gx, x1];
+    // 编号列：编号与词条之间
+    const nums = rows.map((r) => r.N).filter((p): p is Piece => !!p);
+    const nx = nums.length >= 4 ? (Math.max(...nums.map((p) => p.x1)) + A) / 2 : undefined;
+    const xs = [x0, ...(nx !== undefined ? [nx] : []), gx, ...(colonCol ? [(cx1 + B) / 2] : []), x1];
     // 行界写成不可见的横线（无横线时上下格会被纵向合并成一格）
     const hs: HSeg[] = ys.map((y) => ({ y, x0, x1, w: 0, color: "none", src: [] }));
-    out.push({ x0, x1, y0, y1, xs, ys, hs, vs: xs.map((x) => ({ x, y0, y1, w: 0, color: "none", src: [] })), spans });
+    out.push({ x0, x1, y0, y1, xs, ys, hs, vs: xs.map((x) => ({ x, y0, y1, w: 0, color: "none", src: [] })), spans, borderless: true });
     for (const sp of spans) taken.add(sp);
   }
   return out;
@@ -1724,11 +1804,17 @@ function buildPara(lines: Line[], r: Region, blockEdge: number, ctx: Ctx): Para 
   const kept = runs.map((x) => x.tab || x.br || !!x.text);
   // run 过滤后下标会变化：换算成过滤后的下标
   const remap = (k: number) => kept.slice(0, k).filter(Boolean).length;
+  // 末行排满：版心被页码、签字栏等撑宽时（Series B 认购协议：版心右界 556 pt，正文满行都止于 525.5 pt），文字块的
+  // 右边缘也随之偏右，末行停在正文右界的段落被当成没排满，跨页的条款在页首断成两段、分开翻译（2026-11-30
+  // 案例 10：12 处）。所以末行到达正文栏右界（textColumn），或两端对齐的段落末行与本段其余各行同一右界，也算排满
+  const fullEdge = Math.min(r.x1, blockEdge > r.x0 ? blockEdge : r.x1);
+  const atColumnEdge = !!col && Math.abs(col.x1 - lastLine.x1) <= Math.max(3, 0.01 * colW);
+  const atOwnEdge = align === "both" && lines.length >= 2 && Math.abs(paraRight - lastLine.x1) <= Math.max(1.5, 0.004 * W);
   return {
     // 末行排满到右边界：以文字块自己的右边缘为准（版心可能被页码等撑宽，比正文的右边缘更靠右）
     // 左对齐的西文段落末行停在句子中间（没有句末标点、占了大半行宽）：下一页 / 下一栏接着写，也算排满
-    lastFull: Math.min(r.x1, blockEdge > r.x0 ? blockEdge : r.x1) - lastLine.x1 <= Math.max(3, 0.04 * W) ||
-      (align === "left" && openEnded(lastLine, Math.min(r.x1, blockEdge > r.x0 ? blockEdge : r.x1))),
+    lastFull: fullEdge - lastLine.x1 <= Math.max(3, 0.04 * W) || atColumnEdge || atOwnEdge ||
+      (align === "left" && openEnded(lastLine, fullEdge)),
     kind: "p", runs: runs.filter((_, k) => kept[k]), align, indLeft, indRight, firstLine, ...(labelTab && tabs.length === 1 ? { labelTab: true } : {}),
     spaceBefore: 0, lineHeight, tabs: tabs.sort((a, b) => a.pos - b.pos), size,
     lineFits: lineFits.map((f) => ({ ...f, start: remap(f.start), end: remap(f.end) })),
@@ -2229,6 +2315,12 @@ function buildTable(t: TableDraft, fills: FillRect[], originX: number, ctx: Ctx)
         });
         if (spans.length) {
           const lines = buildLines(spans);
+          const sp0 = lines[0].spans[0], w0 = sp0.text.trimStart().split(/\s+/)[0] ?? "";
+          cell.geo = {
+            x0: lines[0].x0, firstBase: lines[0].baseline, lastBase: lines[lines.length - 1].baseline, lines: lines.length,
+            size: median(lines.map((l) => l.size)), lastX1: lines[lines.length - 1].x1, maxX1: Math.max(...lines.map((l) => l.x1)),
+            firstWord: sp0.text.trim().length ? (sp0.x1 - sp0.x0) * w0.length / sp0.text.trim().length : 0,
+          };
           const region: Region = { x0: box.x0 + CELL_MARGIN, x1: box.x1 - CELL_MARGIN, overhang: CELL_MARGIN - 0.3, cell: true };
           const contentTop = lines[0].top, contentBottom = lines[lines.length - 1].bottom;
           const topGap = contentTop - box.y0, bottomGap = box.y1 - contentBottom;
@@ -2773,7 +2865,9 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
     // 以"行"为单位统计左右边界（片段级统计会被行内的词间断开干扰）
     const pls = buildLines(free);
     for (const l of pls) { xs0.push(l.x0); xs1.push(l.x1); }
-    for (const t of tables) { tableX0.push(t.x0); tableX1.push(t.x1); }
+    // 没有框线的清单表只按文字的边界算（单元格边距挂在版心外，同 Word 的表格）：从正文左界起排的编号清单（附表 I-C、附表 II）
+    // 把版心左界往外推了 2.85 pt，全文按正文栏居中的标题都认不出了（2026-11-30）
+    for (const t of tables) { tableX0.push(t.borderless ? t.x0 + CELL_MARGIN : t.x0); tableX1.push(t.borderless ? t.x1 - CELL_MARGIN : t.x1); }
     // 双栏的页面：两栏都必须落在版心里（栏宽 = 栏间距到版心边界）。只有一页是双栏时（扫描件首页的著录项目），
     // 全文统计会把它比正文宽的左右边界当成离群值滤掉，左栏从版心外起排、整页错乱。和表格一样把两栏的外边界算进版心
     if (pls.length >= 6) {
@@ -3557,6 +3651,7 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
 
   // 流式模式：合并被分栏、分页切断的段落（左栏末段 + 右栏首段、上一页末段 + 下一页首段）
   if (flow) mergeSplitParagraphs(blocks, ctx);
+  if (flow) for (const b of blocks) if (b.kind === "table") mergeWrappedRows(b, ctx);
   // 流式模式：表题与下面的表格 / 表格图片、图片与下面的图题保持在同一页
   if (flow) {
     const capRe = /^\s*((table|tab\.)\s*[\dIVXLC]+|TABLE\s+[IVXLC\d]+|表\s*\d+)/i, figRe = /^\s*((fig\.?|figure)\s*\d+|图\s*\d+)/i;
@@ -3684,6 +3779,124 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
 
 const textOfPara = (p: Para) => p.runs.map((r) => (r.tab ? "\t" : r.text)).join("");
 
+/** 把 b 的文字接到 a 的末尾（断开处的空格、软连字符按两侧文字处理） */
+/** 并段用到的上下文：判断行尾连字符是不是排版断词 */
+type JoinCtx = Pick<Ctx, "words" | "hyphenated" | "counts" | "softHyphens">;
+
+function appendRuns(a: Para, b: Para, ctx: JoinCtx) {
+  const tail = a.runs[a.runs.length - 1], head = b.runs[0];
+  if (tail && head && !tail.tab && !head.tab) {
+    tail.text = tail.text.replace(/\s+$/, "");
+    const ht = head.text.replace(/^\s+/, "");
+    if (/[A-Za-z]-$/.test(tail.text) && /^[A-Za-z]/.test(ht) && isSoftHyphen(tail.text.slice(0, -1), ht, ctx.words, ctx.hyphenated, ctx.counts)) {
+      tail.text = tail.text.slice(0, -1);
+      ctx.softHyphens++;
+    } else if (!/[-‐]$/.test(tail.text) && !(CJK.test(tail.text.slice(-1)) && CJK.test(ht[0] ?? ""))) tail.text += " ";
+    head.text = ht;
+  }
+  if (b.pageMark && head) a.runs.push({ ...head, text: "", pageMark: true });
+  a.runs.push(...b.runs.filter((r) => r.tab || r.text));
+}
+
+/**
+ * 流式模式：没有横线分开的表格里，名称一栏折行的续行被拆成了单独的行（认购协议附表 I-C 股权表：“James Tan (options
+ * granted” / “under 2011 Equity Incentive” / “Plan)”三行，数量、比例只在第一行，2026-11-30）：译文里一个股东名称断成三格，
+ * 各自翻译。只有第一格有字、其余格都空的行，若读得出是上一行第一格的续行，就并进那一格。
+ *
+ * 只有第一格有字的行也可能是一条独立的条目（没有数量的股东“eBay”、小计、分组标题）：并错了就把两个股东合成一个，
+ * 数量也归错了人（2026-12-01 复核：“Alpha Holdings｜100”下面的“eBay｜空”只因小写起头就被并成“Alpha Holdings eBay｜100”）。
+ * 所以从上往下逐行看，每一行与上一行（含已并进来的续行）的整段文字比较，把证据加起来，合计两分才并：
+ * - 文字：上一格括号没闭合（3）；这一行只是公司名称的后缀 Limited、I, L.P.、Plan)（3）；上一格以逗号、& 或 and / of 等
+ *   连接词结尾（2）；这一行小写起头（1，也可能是 eBay 这样的名称）；上一格缺公司后缀、这一行（连同紧跟的后缀行）以
+ *   Limited / L.P. 等收尾，名称在这一行才写完（1）；上一格已是完整的公司名称（-1）
+ * - 折行：这一行的第一个词放不进上一格末行（排版只能折到下一行）（1）；放得进还有富余（-1，不是自然折行）
+ * - 行距：这一行紧跟上一格末行，明显小于表里条目之间的间距（2）；与条目间距一样宽，而表里能看出行距比条目间距小，
+ *   或比条目间距还宽（-2）；悬挂缩进的续行（比首行靠右）（1）
+ * - 不并：两行之间有横线、字号不同、比上一格首行更靠左（凸出）、以编号或项目符号起头
+ * 证据不足时保留独立的行：漏并只是一个名称占两格，错并会改变内容。连续几行都是续行（名称跨四行：
+ * “… (options granted” / “under 2011 Equity” / “Incentive Plan, vesting” / “shares)”）逐行并进同一格，括号闭合以前都算续行
+ */
+export function mergeWrappedRows(t: Table, ctx: JoinCtx) {
+  const textOf = (c: Cell | undefined) => (c?.blocks ?? []).map((p) => textOfPara(p)).join(" ").trim();
+  const ruled = (b: Border | null | undefined) => !!b && b.width > 0 && b.color !== "none";
+  const othersHaveText = (row: Table["rows"][number]) => row.cells.slice(1).some((c) => textOf(c));
+  const SUFFIX_LINE = /^(?:Limited|Ltd\.?|L\.?P\.?|LLC|Inc\.?|Co\.,? Ltd\.?|Corp(?:oration|\.)?|(?:[IVX]+|\d+),? L\.?P\.?|Plan\)?|Partners?|Pte\.? Ltd\.?|GmbH|S\.A\.|B\.V\.|N\.V\.|AG)$/i;
+  const ENTITY_END = /\b(?:Limited|Ltd\.?|Inc\.?|L\.P\.|LLC|Corporation|Corp\.|GmbH|Pte\. Ltd\.)(?:\s*\([^()]*\))?$/;
+  const openCount = (s: string) => (s.match(/[(（[]/g) ?? []).length - (s.match(/[)）\]]/g) ?? []).length;
+  // 表里的行距（同一格里折行的两行基线间距）、条目间距（相邻两条都在别的栏有字的条目之间）、第一栏文字的右界
+  const pitches: number[] = [], gaps: number[] = [];
+  let colRight = -Infinity;
+  for (const row of t.rows) for (const [k, c] of row.cells.entries()) {
+    const g = c.geo;
+    if (g && g.lines >= 2) pitches.push((g.lastBase - g.firstBase) / (g.lines - 1));
+    if (g && k === 0) colRight = Math.max(colRight, g.maxX1);
+  }
+  for (let r = 1; r < t.rows.length; r++) {
+    const a = t.rows[r - 1], b = t.rows[r], ga = a.cells[0]?.geo, gb = b.cells[0]?.geo;
+    if (ga && gb && a.cells.length === b.cells.length && othersHaveText(a) && othersHaveText(b)) gaps.push(gb.firstBase - ga.lastBase);
+  }
+  const linePitch = pitches.length ? median(pitches) : undefined;
+  const entryGap = gaps.length >= 2 ? median(gaps) : undefined;
+  const lone = (r: number) => {
+    const row = t.rows[r], prev = t.rows[r - 1];
+    return !!row && !!prev && row.cells.length === prev.cells.length && row.cells.length >= 2 && !!textOf(row.cells[0]) && !othersHaveText(row) &&
+      !row.cells.some((c) => c.vMerge === "restart") && row.cells[0].blocks.length === 1;
+  };
+  /** 这一行连同紧跟的后缀行（“Investments Asia 8 (Cayman)” / “Limited”）：看名称在哪一行写完 */
+  const unitText = (r: number) => {
+    let s = textOf(t.rows[r].cells[0]);
+    for (let k = r + 1; lone(k) && (openCount(s) > 0 || SUFFIX_LINE.test(textOf(t.rows[k].cells[0]))); k++) s += " " + textOf(t.rows[k].cells[0]);
+    return s;
+  };
+
+  const evidence = (above: string, r: number, ga: Cell["geo"], gb: Cell["geo"]): number => {
+    const below = textOf(t.rows[r].cells[0]);
+    let score = 0;
+    const open = openCount(above);
+    if (open > 0) score += 3;
+    else if (SUFFIX_LINE.test(below)) score += 3;
+    else if (/(?:[,，&]|\b(?:and|or|of|the|for|in|under|to|de|du))$/i.test(above)) score += 2;
+    else if (/^[a-z]/.test(below)) score += 1;
+    if (open <= 0 && ENTITY_END.test(above)) score -= 1;
+    else if (open <= 0 && !SUFFIX_LINE.test(below) && /^[A-Z]/.test(below) && ENTITY_END.test(unitText(r))) score += 1;
+    if (ga && gb) {
+      const size = Math.max(ga.size, gb.size), gap = gb.firstBase - ga.lastBase;
+      if (gb.x0 < ga.x0 - 0.6 * size) return -9;
+      if (gb.x0 > ga.x0 + 0.6 * size) score += 1;
+      if (Number.isFinite(colRight) && gb.firstWord > 0) {
+        const end = ga.lastX1 + 0.25 * size + gb.firstWord;
+        if (end > colRight + 0.15 * size) score += 1;
+        else if (end <= colRight - 0.5 * size) score -= 1;
+      }
+      if (entryGap !== undefined) {
+        if (gap <= entryGap - 0.3 * size) score += 2;
+        else if (gap >= entryGap + 0.5 * size) score -= 2;
+        else if (linePitch !== undefined && entryGap - linePitch >= 0.3 * size && gap >= entryGap - 0.15 * size) score -= 2;
+      }
+    }
+    return score;
+  };
+
+  for (let r = 1; r < t.rows.length; r++) {
+    if (!lone(r)) continue;
+    const row = t.rows[r], prev = t.rows[r - 1];
+    const first = textOf(row.cells[0]), above = textOf(prev.cells[0]);
+    if (!above || ruled(row.cells[0].borders.top) || ruled(prev.cells[0].borders.bottom)) continue;
+    const head = first.split(/\s/)[0];
+    if (BULLET.test(head) || CLAUSE_LABEL.test(head)) continue;
+    const ga = prev.cells[0].geo, gb = row.cells[0].geo;
+    if (ga && gb && Math.abs(ga.size - gb.size) > 0.5) continue;
+    if (evidence(above, r, ga, gb) < 2) continue;
+    const target = [...prev.cells[0].blocks].reverse().find((p) => textOfPara(p).trim());
+    if (!target) continue;
+    appendRuns(target, row.cells[0].blocks[0], ctx);
+    if (ga && gb) { ga.lastBase = gb.lastBase; ga.lines += gb.lines; ga.lastX1 = gb.lastX1; ga.maxX1 = Math.max(ga.maxX1, gb.maxX1); }
+    prev.height += row.height;
+    t.rows.splice(r, 1);
+    r--;
+  }
+}
+
 /** 流式模式：合并被分栏、分页切断的段落 */
 function mergeSplitParagraphs(blocks: Block[], ctx: Ctx) {
   const body = blocks.filter((b): b is Para => b.kind === "p" && !b.tiny && textOfPara(b).length > 40);
@@ -3719,25 +3932,60 @@ function mergeSplitParagraphs(blocks: Block[], ctx: Ctx) {
   };
   const out: Block[] = [];
   let last: Para | null = null;
+  const lastCellPara = (t: Table): Para | undefined => {
+    const row = t.rows[t.rows.length - 1];
+    const cell = row && [...row.cells].reverse().find((c) => c.blocks.some((x) => textOfPara(x).trim()));
+    const ps = cell?.blocks.filter((x) => textOfPara(x).trim());
+    return ps?.[ps.length - 1];
+  };
+  const continuesCell = (a: Para, b: Para) => {
+    const at = textOfPara(a).trimEnd(), bt = textOfPara(b).trimStart();
+    return !!at && !!bt && !b.tabs.length && !b.floats?.length && !b.inlineImages?.length && b.heading === undefined &&
+      Math.abs(a.size - b.size) <= 0.3 && !/[.!?。！？:：;；]["'”’)\]]?$/.test(at) &&
+      (/^[a-z]/.test(bt) || (CJK.test(at.slice(-1)) && CJK.test(bt[0])) || /^(?:Limited|Ltd\.?|L\.P\.|LLC|Inc\.?)\b/.test(bt)) &&
+      !BULLET.test(bt.split(/\s/)[0]) && !CLAUSE_LABEL.test(bt.split(/\s/)[0]);
+  };
+  const openBracket = (t: string) => (t.match(/[(（[]/g) ?? []).length > (t.match(/[)）\]]/g) ?? []).length;
+  const closesCell = (a: Para, b: Para) => {
+    const bt = textOfPara(b).trim();
+    return !!bt && bt.length <= 80 && !b.tabs.length && !b.floats?.length && !b.inlineImages?.length && !b.images?.length &&
+      b.heading === undefined && !b.runs.some((r) => r.br) && Math.abs(a.size - b.size) <= 0.3 &&
+      !BULLET.test(bt.split(/\s/)[0]) && !CLAUSE_LABEL.test(bt.split(/\s/)[0]);
+  };
+  let cellCont: Para | null = null;
   for (const b of blocks) {
     if (b.kind === "p" && b.tiny) {
       if (b.sectionEnd || b.inlineImages || b.borderBottom || b.pageBreakBefore) last = null;
       out.push(b);
       continue;
     }
+    // 上一页以表格收尾、末格的文字停在句子中间，这一页第一段是它的续行（释义表的最后一条释义跨页：
+    // “…resulting from the conversion of the full” / “principal amount of the Note;”，2026-11-30 认购协议）：
+    // 续行并进那一格。续行只有一行时两侧留白可能恰好接近，被当成居中，所以不看对齐方式。
+    // 表格与续行之间的页首标记段（PageStart：没有文字的小段）跳过
+    let k = out.length - 1;
+    while (k >= 0) {
+      const o = out[k];
+      if (o.kind !== "p" || !o.tiny || textOfPara(o).trim() || o.sectionEnd || o.inlineImages?.length || o.images?.length) break;
+      k--;
+    }
+    const prev = k >= 0 ? out[k] : undefined;
+    const tail = prev?.kind === "table" ? lastCellPara(prev) : undefined;
+    if (b.kind === "p" && b.regionStart && tail && continuesCell(tail, b)) {
+      appendRuns(tail, b, ctx);
+      cellCont = tail;
+      continue;
+    }
+    // 续行之后紧跟的几行（股东名称跨页后剩下三行：“Limited (and including the” / “Convertible Note Conversion” /
+    // “Shares)”，2026-12-01 认购协议附表 I-C）：那一格的括号还没闭合时，后面不带编号、字号相同的短行也是同一格的续行，
+    // 括号闭合为止
+    if (b.kind === "p" && tail && tail === cellCont && openBracket(textOfPara(tail)) && closesCell(tail, b)) {
+      appendRuns(tail, b, ctx);
+      continue;
+    }
+    cellCont = null;
     if (b.kind === "p" && last && b.regionStart && last.regionEnd && canMerge(last, b)) {
-      const tail = last.runs[last.runs.length - 1], head = b.runs[0];
-      if (tail && head && !tail.tab && !head.tab) {
-        tail.text = tail.text.replace(/\s+$/, "");
-        const ht = head.text.replace(/^\s+/, "");
-        if (/[A-Za-z]-$/.test(tail.text) && /^[A-Za-z]/.test(ht) && isSoftHyphen(tail.text.slice(0, -1), ht, ctx.words, ctx.hyphenated, ctx.counts)) {
-          tail.text = tail.text.slice(0, -1);
-          ctx.softHyphens++;
-        } else if (!/[-‐]$/.test(tail.text) && !(CJK.test(tail.text.slice(-1)) && CJK.test(ht[0] ?? ""))) tail.text += " ";
-        head.text = ht;
-      }
-      if (b.pageMark && head) last.runs.push({ ...head, text: "", pageMark: true });
-      last.runs.push(...b.runs.filter((r) => r.tab || r.text));
+      appendRuns(last, b, ctx);
       last.regionEnd = b.regionEnd;
       last.lastFull = b.lastFull;
       continue;

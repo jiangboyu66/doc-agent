@@ -270,7 +270,7 @@ export async function pdfToDocx(buf: Buffer, opts: { engine?: PdfEngine; title?:
       // 文字层只是另外加的页码、页眉、正文全在扫描图里的页（scan.separateText）：照样是没读出来的扫描页
       if (!pg.images.length || (pg.spans.reduce((n, sp) => n + sp.text.replace(/\s/g, "").length, 0) >= 10 && !pg.scan?.separateText)) continue;
       if (!pg.images.some((im) => im.x1 - im.x0 >= 0.5 * pg.width && im.y1 - im.y0 >= 0.3 * pg.height)) continue;
-      if (pg.scan && !looksLikeText(pg.scan)) picture.push(pg.index + 1);
+      if (pg.scan && !looksLikeText(pg.scan, !!opts.scanBlocks)) picture.push(pg.index + 1);
       else {
         unread.push(pg.index + 1);
         // 拆不开的（彩色、灰度照片式、上下拼条的扫描图）无法判断：按"文字没被读出来"算，另外列出，调用方替换前自己确认

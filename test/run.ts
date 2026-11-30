@@ -2531,6 +2531,188 @@ await test("封面居中、靠右的行（cover-center.pdf）：版心被一页�
   }
 });
 
+await test("跨页、跨行断开的句子（split-clauses.pdf）：版心被超宽的表格撑宽时，末行排到正文右界的条款与下一页的续行合成一段；以句号收尾的条款、新编号的条款不合并；释义表里词条长、两端对齐拉开词距的释义仍在表里；跨页的最后一条释义的末行并进上一页表格的那一格", async () => {
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const pdf = await fixture("split-clauses.pdf");
+  const text = (p: string) => (p.match(/<w:t[^>]*>[^<]*<\/w:t>/g) ?? []).map((t) => t.replace(/<[^>]+>/g, "")).join("").replace(/&amp;/g, "&");
+  for (const mode of ["flow", "exact"] as const) {
+    const { report } = await pdfToDocx(pdf, { mode });
+    eq(report.textCoverage, 1, `${mode}：文字完整`);
+  }
+  const { data } = await pdfToDocx(pdf, { mode: "flow" });
+  const xml = new ZipPackage(data).readText("word/document.xml");
+  const body = xml.replace(/<w:tbl>[\s\S]*?<\/w:tbl>/g, "");
+  const paras = (body.match(/<w:p[ >][\s\S]*?<\/w:p>/g) ?? []).map(text).filter((t) => t.trim());
+  const has = (t: string) => paras.some((p) => p.includes(t));
+  // (E) 的末行停在“notice to any”，排到正文右界 525.5 pt（版心被第 6 页的表格撑到 556）：与下一页的续行合成一段
+  assert(has("notice to any third parties (including Governmental Approvals)"), `(E) 与续行合成一段：${JSON.stringify(paras.filter((p) => /notice to any|third parties/.test(p)))}`);
+  // 不缩进的正文末行排满、停在“the”：与下一页小写起排的续行合成一段
+  assert(has("a certified copy of the register of members of the Company"), "页末正文与续行合成一段");
+  // (F) 末行排满但以句号收尾，下一页是新编号 (G)：各自成段
+  assert(paras.some((p) => p.startsWith("(G)")) && !paras.some((p) => p.includes("Closing Date.") && p.includes("(G)")), "(F)、(G) 各自成段");
+  // 释义表：每条一行两格；长词条、两端对齐拉开词距的释义都在表里，释义完整
+  const cells = [...xml.matchAll(/<w:tc>[\s\S]*?<\/w:tc>/g)].map((m) => text(m[0]).trim());
+  const cell = (t: string) => cells.findIndex((c) => c === t);
+  for (const term of ["“Golden Apple Project”", "“Intellectual Property Rights”", "“Material Contract”", "“Note Conversion Shares”"]) {
+    assert(cell(term) >= 0, `“${term}”自成一格：${JSON.stringify(cells.slice(0, 30))}`);
+  }
+  assert(cells[cell("“Golden Apple Project”") + 1]?.startsWith("means the Golden Apple Center") && cells[cell("“Golden Apple Project”") + 1]?.endsWith("certain other parties;"), "Golden Apple Project 的释义在右格、完整");
+  assert(cells[cell("“Intellectual Property Rights”") + 1]?.includes("therefor, inventions, discoveries, improvements, concepts, innovations"), "两端对齐拉开词距的一行仍在释义格里");
+  // 跨页：上一页最后一条释义停在“the full”，这一页页首独自一行“principal amount of the Note;”：并进那一格
+  assert(cells[cell("“Note Conversion Shares”") + 1]?.endsWith("conversion of the full principal amount of the Note;"), `跨页的释义末行并进那一格：${cells[cell("“Note Conversion Shares”") + 1]}`);
+  assert(!paras.some((p) => p.trim() === "principal amount of the Note;"), "续行不再单独成段");
+  assert(!paras.some((p) => /Rights”|inventions/.test(p)), "释义表的行没有落到正文里");
+});
+
+await test("扫描页分块（scan-pages.pdf）：行间的碎墨迹不把行距算小，整段条款是一块、末行不单独成块；字母连成一片的词、目录里连在一起的粗体大写仍是字，墨迹都进了块；签署页、附表页按块翻译，手写签名留在底图上；附图页仍整页留图；不分块时附表页仍是附图", async () => {
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
+  const pdf = await fixture("scan-pages.pdf");
+  const pages = await extractPdf(pdf, { scanBlocks: true });
+  /** 底图上一块范围（pt）里的深色像素数 */
+  const inkIn = (png: Uint8Array, x0: number, y0: number, x1: number, y1: number) => {
+    const g = decodeGrayPng(Buffer.from(png));
+    const sx = g.w / 595, sy = g.h / 842;
+    let n = 0;
+    for (let y = Math.round(y0 * sy); y < Math.round(y1 * sy); y++) for (let x = Math.round(x0 * sx); x < Math.round(x1 * sx); x++) if (g.data[y * g.w + x] < 128) n++;
+    return n;
+  };
+  // 第 1 页：6.4 十二行是一块（原先末行单独成块），字号按行距、字高算不小于 12 pt；6.5 三行也是一块
+  const t1 = pages[0].scan?.textBlocks;
+  assert(t1, "第 1 页拆块");
+  const c64 = t1!.blocks.filter((b) => b.y1 > 110 && b.y0 < 290 && b.x1 > 300);
+  eq(c64.length, 1, `6.4 是一块：${JSON.stringify(c64.map((b) => [b.y0, b.y1, b.lines]))}`);
+  eq(c64[0].lines, 12, "6.4 十二行");
+  assert(c64[0].size >= 12, `6.4 的字号 ${c64[0].size}`);
+  const c65 = t1!.blocks.filter((b) => b.y0 > 290 && b.y1 < 360);
+  eq(c65.length, 1, "6.5 是一块");
+  eq(c65[0].lines, 3, "6.5 三行");
+  // 字母连成一片的“Shareholdings”（升部到降部比 1.8 个字高高）：墨迹在块里，底图上 6.4 的范围里没有字
+  eq(inkIn(t1!.background, 105, 105, 530, 290), 0, "6.4 的字都进了块");
+  // 第 2 页：签署页拆块；手写签名的大笔画留在底图上，没有块盖住
+  const t2 = pages[1].scan?.textBlocks;
+  assert(t2, "签署页拆块");
+  for (const top of [140, 350, 560]) {
+    assert(inkIn(t2!.background, 330, top - 8, 455, top + 30) > 500, `签名（${top}）留在底图上`);
+    assert(!t2!.blocks.some((b) => b.x1 > 345 && b.x0 < 445 && b.y1 > top && b.y0 < top + 25), `没有块盖住签名（${top}）`);
+  }
+  // 第 3 页：附表页拆块（表格线留在底图上），表里的名称各在块里
+  const t3 = pages[2].scan?.textBlocks;
+  assert(t3 && t3.blocks.length >= 10, `附表页拆块：${t3?.blocks.length}`);
+  // 第 5 页：目录页，粗体大写连在一起的标题都进了块
+  const t5 = pages[4].scan?.textBlocks;
+  assert(t5, "目录页拆块");
+  eq(inkIn(t5!.background, 105, 88, 300, 300), 0, "目录标题的字都进了块");
+  // 报告：分块时第 1、2、3、5 页拆块，第 4 页是附图；不分块时附表页仍是附图（整页换成识别出的段落会丢掉表格线）
+  const withBlocks = (await pdfToDocx(pdf, { mode: "flow", scanBlocks: true })).report.scanPages;
+  eq(JSON.stringify(withBlocks?.blocks), "[1,2,3,5]", `分块：${JSON.stringify(withBlocks)}`);
+  eq(JSON.stringify(withBlocks?.picture), "[4]", "附图页整页留图");
+  const plain = (await pdfToDocx(pdf, { mode: "flow" })).report.scanPages;
+  eq(JSON.stringify(plain?.picture), "[3,4]", `不分块：${JSON.stringify(plain)}`);
+});
+
+await test("签署页的见证人（scan-witness.pdf）：手写签名里断开的大写 H、X 不排进旁边“in the presence of:”那一块（块换成译文时会一起抹掉）；签名降部碰到的印刷姓名“HUANG XIAOJING”整行留在底图上，不拆成一半在块里、一半在底图上；见证人的职务、签署栏各行仍在块里", async () => {
+  const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
+  const pages = await extractPdf(await fixture("scan-witness.pdf"), { scanBlocks: true });
+  const t = pages[0].scan?.textBlocks;
+  assert(t, "签署页拆块");
+  const g = decodeGrayPng(Buffer.from(t!.background));
+  const sx = g.w / pages[0].width, sy = g.h / pages[0].height;
+  const ink = (x0: number, y0: number, x1: number, y1: number) => {
+    let n = 0;
+    for (let y = Math.round(y0 * sy); y < Math.round(y1 * sy); y++) for (let x = Math.round(x0 * sx); x < Math.round(x1 * sx); x++) if (g.data[y * g.w + x] < 128) n++;
+    return n;
+  };
+  for (const base of [208, 508]) {
+    const x = 171.9;  // “in the presence of:”的行尾后 6.5 pt
+    assert(ink(x - 1, base - 12, x + 11, base + 8) > 300, `手写的 H 留在底图上（${base}）：${ink(x - 1, base - 12, x + 11, base + 8)}`);
+    assert(ink(x + 49, base - 12, x + 61, base + 9) > 300, `手写的 X 留在底图上（${base}）`);
+    eq(ink(70, base - 9, 163, base + 3), 0, `“in the presence of:”在块里（${base}）`);
+    const left = ink(155, base + 23, 205, base + 33), right = ink(205, base + 23, 265, base + 33);
+    assert(left > 1000 && right > 1000, `姓名整行留在底图上，不拆开（${base}）：左 ${left}、右 ${right}`);
+    assert(!t!.blocks.some((b) => b.y0 < base + 32 && b.y1 > base + 24 && b.x1 > 160 && b.x0 < 260), `没有块盖住姓名的一部分（${base}）`);
+    eq(ink(146, base + 38, 280, base + 48), 0, `职务“Solicitor, Hong Kong SAR”在块里（${base}）`);
+    eq(ink(70, base - 53, 230, base - 12), 0, `签署栏各行在块里（${base}）`);
+  }
+});
+
+await test("“标签：值”清单与股权表（label-lists.pdf）：带编号、单倍行距的公司详情清单写成编号｜标签｜冒号｜值的表，折行的值留在本行；子公司清单的中文名在名称格里；股权表折行的股东名称并成一格；从正文左界起排的清单写成表后，标题仍居中", async () => {
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const pdf = await fixture("label-lists.pdf");
+  const text = (p: string) => (p.match(/<w:t[^>]*>[^<]*<\/w:t>/g) ?? []).map((t) => t.replace(/<[^>]+>/g, "")).join("").replace(/&amp;/g, "&");
+  for (const mode of ["flow", "exact"] as const) eq((await pdfToDocx(pdf, { mode })).report.textCoverage, 1, `${mode}：文字完整`);
+  const xml = new ZipPackage((await pdfToDocx(pdf, { mode: "flow" })).data).readText("word/document.xml");
+  const tables = (xml.match(/<w:tbl>[\s\S]*?<\/w:tbl>/g) ?? []).map((tb) => (tb.match(/<w:tr[ >][\s\S]*?<\/w:tr>/g) ?? []).map((tr) =>
+    (tr.match(/<w:tc>[\s\S]*?<\/w:tc>/g) ?? []).map((tc) => text(tc).trim())));
+  const details = tables.find((tb) => tb.some((row) => row.includes("Registered Office")));
+  assert(details, `公司详情是表：${JSON.stringify(tables.map((tb) => tb[0]))}`);
+  eq(details!.length, 10, "十行");
+  eq(JSON.stringify(details![0]), JSON.stringify(["1.", "Name", ":", "NIT Education Group Limited"]), "编号｜标签｜冒号｜值");
+  const row = (label: string) => details!.find((r) => r[1] === label);
+  assert(row("Registered Office")?.[3] === "P.O. Box, Walker House, 87 Mary Street, George Town, Grand Cayman, KY1-9005, Cayman Islands,", `折行的值在本行：${JSON.stringify(row("Registered Office"))}`);
+  assert(row("Authorized Share Capital")?.[3]?.startsWith("US$1,021,360 divided"), "折行的标签、值都在本行");
+  eq(row("Registered Agent")?.[0], "10.", "第 10 条的编号与标签分开");
+  const subs = tables.find((tb) => tb.some((r) => r.includes("NIT Consulting Limited")));
+  assert(subs && subs.length === 12, `子公司清单十二行：${subs?.length}`);
+  assert(subs!.some((r) => r[1] === "Beijing International School (北京市朝阳区爱迪外国语学校)" && r[2] === "(PRC)"), "中文名在名称格里");
+  const holders = tables.find((tb) => tb.some((r) => r[0] === "Total"));
+  assert(holders, "股权表");
+  for (const name of ["James Tan (options granted under 2011 Equity Incentive Plan)", "Ming Capital Partners EF I Limited", "Welkin Education Investments I, L.P."]) {
+    assert(holders!.some((r) => r[0] === name && r[1] && r[2]), `“${name}”一格，数量、比例在同一行：${JSON.stringify(holders)}`);
+  }
+  assert(!holders!.some((r) => /^(?:under 2011|Plan\)|Limited|I, L\.P\.)$/.test(r[0])), "没有只剩名称续行的行");
+  const paras = xml.replace(/<w:tbl>[\s\S]*?<\/w:tbl>/g, "").match(/<w:p[ >][\s\S]*?<\/w:p>/g) ?? [];
+  for (const t of ["SCHEDULE I-C", "SCHEDULE II", "SHAREHOLDING STRUCTURE"]) {
+    const p = paras.find((x) => text(x).trim() === t);
+    assert(p && /<w:jc w:val="center"\/>/.test(p), `“${t}”居中`);
+  }
+});
+
+await test("股权表里只有名称一栏有字的行（cap-table.pdf）：有证据才并进上一行的名称（括号没闭合、只剩公司后缀、首行放不下下一个词而名称在续行写完）；没有数量的独立股东（eBay、Beta Growth）各占一行，数量不归错人；名称跨四行整格合并；小计下面的分组表头另起一行", async () => {
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const pdf = await fixture("cap-table.pdf");
+  const text = (p: string) => (p.match(/<w:t[^>]*>[^<]*<\/w:t>/g) ?? []).map((t) => t.replace(/<[^>]+>/g, "")).join("").replace(/&amp;/g, "&");
+  for (const mode of ["flow", "exact"] as const) eq((await pdfToDocx(pdf, { mode })).report.textCoverage, 1, `${mode}：文字完整`);
+  const xml = new ZipPackage((await pdfToDocx(pdf, { mode: "flow" })).data).readText("word/document.xml");
+  const tables = (xml.match(/<w:tbl>[\s\S]*?<\/w:tbl>/g) ?? []).map((tb) => (tb.match(/<w:tr[ >][\s\S]*?<\/w:tr>/g) ?? []).map((tr) =>
+    (tr.match(/<w:tc>[\s\S]*?<\/w:tc>/g) ?? []).map((tc) => text(tc).trim())));
+  const holders = tables.find((tb) => tb.some((r) => r[0] === "Total"));
+  assert(holders, `股权表：${JSON.stringify(tables)}`);
+  const body = holders!.slice(holders!.findIndex((r) => r[0] === "Alpha Holdings"));
+  const expected = [
+    ["Alpha Holdings", "7,000,000", "70.00%"],
+    ["eBay", "", ""],
+    ["Kevin Yung (options granted under 2011 Equity Incentive Plan, vesting shares)", "269,689", "2.70%"],
+    ["Subtotal", "7,269,689", ""],
+    ["", "No. of Series A Preferred Shares", ""],
+    ["D. E. Shaw Composite Investments Asia 8 (Cayman) Limited", "2,621,976", "26.22%"],
+    ["Sigma Education Holdings", "100,000", "1.00%"],
+    ["Beta Growth", "", ""],
+    ["Welkin Education Investments I, L.P.", "8,689", "0.08%"],
+    ["Total", "10,000,000", "100%"],
+  ];
+  eq(body.length, expected.length, `行数：${JSON.stringify(body)}`);
+  for (const [k, row] of expected.entries()) eq(JSON.stringify(body[k]), JSON.stringify(row), `第 ${k + 1} 行的名称、数量、比例`);
+});
+
+await test("mergeWrappedRows：没有原位置信息的表（直接构造、旧数据）只凭小写起头不并（“Alpha Holdings｜100”与“eBay｜空”）；括号没闭合的名称跨四行整格合并，之后没有数量的独立股东不并；只剩公司后缀的行并进上一格", async () => {
+  const { mergeWrappedRows } = await import("../src/services/pdfConvert/layout.js");
+  const P = (t: string): any => ({ kind: "p", runs: [{ text: t, font: "Times New Roman", size: 11, bold: false, italic: false, color: "000000" }], align: "left", indLeft: 0, indRight: 0, firstLine: 0, spaceBefore: 0, lineHeight: 13, tabs: [], size: 11 });
+  const C = (t: string): any => ({ width: 100, gridSpan: 1, borders: { top: null, left: null, bottom: null, right: null }, vAlign: "top", blocks: t ? [P(t)] : [] });
+  const T = (rows: string[][]): any => ({ kind: "table", indent: 0, colWidths: [200, 100], rows: rows.map((r) => ({ height: 13, cells: r.map(C) })) });
+  const ctx = { words: new Set<string>(), hyphenated: new Set<string>(), counts: new Map<string, number>(), softHyphens: 0 };
+  const cells = (t: any) => t.rows.map((r: any) => r.cells.map((c: any) => c.blocks.map((p: any) => p.runs.map((x: any) => x.text).join("")).join(" ").trim()));
+  const a = T([["Alpha Holdings", "100"], ["eBay", ""]]);
+  mergeWrappedRows(a, ctx);
+  eq(JSON.stringify(cells(a)), JSON.stringify([["Alpha Holdings", "100"], ["eBay", ""]]), "eBay 不并进 Alpha Holdings，数量仍归 Alpha Holdings");
+  const b = T([["James Tan (options granted", "539,378"], ["under 2011 Equity", ""], ["Incentive Plan, vesting", ""], ["shares)", ""], ["Beta Growth", ""]]);
+  mergeWrappedRows(b, ctx);
+  eq(JSON.stringify(cells(b)), JSON.stringify([["James Tan (options granted under 2011 Equity Incentive Plan, vesting shares)", "539,378"], ["Beta Growth", ""]]), "四行名称一格，括号闭合后的独立股东另占一行");
+  const c = T([["Ming Capital Partners EF I", "1,068,000"], ["Limited", ""], ["Think Best Investments Ltd.", "1,068,000"]]);
+  mergeWrappedRows(c, ctx);
+  eq(JSON.stringify(cells(c)), JSON.stringify([["Ming Capital Partners EF I Limited", "1,068,000"], ["Think Best Investments Ltd.", "1,068,000"]]), "公司后缀并进上一格");
+});
+
 await test("浮动图片的段落相对位置从段落顶部（含段前距）量起", async () => {
   const { writeDocx } = await import("../src/services/pdfConvert/docxWriter.js");
   const { encodePng } = await import("../src/services/pdfConvert/extract.js");
