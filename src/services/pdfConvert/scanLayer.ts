@@ -89,6 +89,12 @@ export interface ScanSplit {
    * 块放进原位置的文本框，识别、翻译后文字落回原来的地方，图留在底图上（US20040163766A1，2026-11-27）
    */
   textBlocks?: { blocks: ScanTextBlock[]; background: Buffer };
+  /**
+   * 页上有文字层，但它不是图里那些字的识别层：文字层的字下面没有墨迹（页码、页眉、批注是另外加的），图里却还有成行的字。
+   * 这样的页按没有文字层的扫描页拆块（textBlocks），文字层的字另外照原样保留（研发测试包 10 号同类：只有页码可以选中、
+   * 正文全在扫描图里的页，原先当成"文字画在扫描图上"，整页图被丢掉、正文裁成小图，没有一个字能翻译，2026-11-30）
+   */
+  separateText?: boolean;
 }
 
 /** 没有文字层的文字页上的一块文字（见 ScanSplit.textBlocks），页面坐标（pt，y 向下） */
@@ -133,7 +139,9 @@ export function splitScan(gray: Gray, box: Box, texts: TextBox[], opts: { blocks
   if (w < 200 || h < 200 || bw <= 0 || bh <= 0) return null;
   // 没有文字层：图里的字就是全部的字
   const bare = !texts.some((t) => t.text.trim());
-  const maxComponents = bare ? MAX_BARE_COMPONENTS : MAX_COMPONENTS;
+  // 文字层只有零星几个字（页码、页眉）：图里可能是一整页正文，连通块按没有文字层的页放宽
+  const sparse = !bare && texts.reduce((n, t) => n + t.text.replace(/\s/g, "").length, 0) < 40;
+  const maxComponents = bare || sparse ? MAX_BARE_COMPONENTS : MAX_COMPONENTS;
   // 网格：约每 pt 2 格（300 dpi 的图每格 2 × 2 像素）。格内有一个墨迹像素就算有墨迹
   const f = Math.max(1, Math.round(w / bw / 2));
   const gw = Math.ceil(w / f), gh = Math.ceil(h / f);
@@ -218,6 +226,8 @@ export function splitScan(gray: Gray, box: Box, texts: TextBox[], opts: { blocks
 
   // 成行的字形：把横向（竖向）相邻的字形连成行，数足够长的行
   const textLines = countLines(kept.filter((it) => it.kind === "glyph"));
+  // 文字层与图里的字各是各的：文字层的字下面几乎没有墨迹，图里没被文字层盖住的字形还排成至少三行（见 ScanSplit.separateText）
+  const separate = sparse && inkUnderText < 0.2 && countLines(kept.filter((it) => it.kind === "glyph" && !inText(it))) >= 3;
 
   // 聚成块：外接框相距不远的并在一起（一行字、相邻的几行、图和它旁边的标注）
   const parent = kept.map((_, i) => i);
@@ -267,7 +277,7 @@ export function splitScan(gray: Gray, box: Box, texts: TextBox[], opts: { blocks
   // 附图、条码、线框所在的区域（框里的标注随图留在底图上）
   const graphicBoxes: Box[] = boxes.filter((b) => b.graphic);
   // 没有文字层的页不拿块拼版面（整页图保留，或按 textBlocks 分块）：只裁图形块，块再多也照样分得出附图页和文字页
-  if (bare) boxes = graphicBoxes.length > MAX_PIECES ? [] : boxes.filter((b) => b.graphic);
+  if (bare || separate) boxes = graphicBoxes.length > MAX_PIECES ? [] : boxes.filter((b) => b.graphic);
   else if (boxes.length > MAX_PIECES) return null;
 
   /** 落在文字行里的漏认字：与它同一行、左右紧挨着的文字片段的基线与字号；压在文字上的（重影）返回 null */
@@ -486,10 +496,11 @@ export function splitScan(gray: Gray, box: Box, texts: TextBox[], opts: { blocks
       split.formWords = { pieces: out, background: encodePng(w, h, cleared, 1) };
     }
   }
-  if (opts.blocks && bare && looksLikeText(split)) {
-    const blocks = scanTextBlocks(gray, box, f, gw, label, comps, kept, graphicBoxes, rules);
+  if (opts.blocks && (bare || separate) && looksLikeText(split)) {
+    const blocks = scanTextBlocks(gray, box, f, gw, label, comps, kept.filter((it) => !(it.kind === "glyph" && inText(it))), graphicBoxes, rules);
     if (blocks) split.textBlocks = blocks;
   }
+  if (separate) split.separateText = true;
   return split;
 }
 

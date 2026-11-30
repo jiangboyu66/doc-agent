@@ -267,7 +267,8 @@ export async function pdfToDocx(buf: Buffer, opts: { engine?: PdfEngine; title?:
     // 标上 pdf2word-page N，调用方识别出文字后可以替换
     const picture: number[] = [], unread: number[] = [], unknown: number[] = [];
     for (const pg of pages) {
-      if (!pg.images.length || pg.spans.reduce((n, sp) => n + sp.text.replace(/\s/g, "").length, 0) >= 10) continue;
+      // 文字层只是另外加的页码、页眉、正文全在扫描图里的页（scan.separateText）：照样是没读出来的扫描页
+      if (!pg.images.length || (pg.spans.reduce((n, sp) => n + sp.text.replace(/\s/g, "").length, 0) >= 10 && !pg.scan?.separateText)) continue;
       if (!pg.images.some((im) => im.x1 - im.x0 >= 0.5 * pg.width && im.y1 - im.y0 >= 0.3 * pg.height)) continue;
       if (pg.scan && !looksLikeText(pg.scan)) picture.push(pg.index + 1);
       else {

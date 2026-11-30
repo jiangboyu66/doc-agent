@@ -2440,6 +2440,97 @@ await test("扫描表单的格（scan-cells.pdf）：竖线先查——两边只
   eq(row(405, 415).map((b) => b.text).join(" | "), "Depth 7.25 m", "两段文字之间的小数点写回");
 });
 
+await test("整页 1 位图像蒙版的扫描页（scan-stencil.pdf）：eCopy 等把黑白扫描页写成 /ImageMask，按扫描页拆成文字块；150 dpi、/Decode [1 0]、CCITT G4 的也认；扫描页与文字页混排；位取反、/Decode 相反的两页像素相同；只有页码可选的扫描页照样拆块、页码保留一次；角上的印章、36 dpi 的底纹、被裁得只剩一角的整页蒙版仍按蒙版", async () => {
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
+  const pdf = await fixture("scan-stencil.pdf");
+  const pages = await extractPdf(pdf, { scanBlocks: true });
+  // 第 1、2、5、6、7 页：整页蒙版是扫描页（10 号股东协议原先 0 段 0 图）；图是白底黑字（/Decode [1 0] 也一样）；
+  // 第 5 页与原件同样是 300 dpi、CCITT G4 编码
+  for (const n of [0, 1, 4, 5, 6]) {
+    const pg = pages[n];
+    assert(pg.scan, `第 ${n + 1} 页按扫描页处理`);
+    eq(pg.images.length, 1, `第 ${n + 1} 页的扫描图记为一张图`);
+    eq(pg.masks?.length ?? 0, 0, `第 ${n + 1} 页的蒙版不再进合成`);
+    const gray = decodeGrayPng(Buffer.from(pg.images[0].png));
+    let dark = 0;
+    for (let i = 0; i < gray.data.length; i++) if (gray.data[i] < 128) dark++;
+    assert(dark > 0 && dark / gray.data.length < 0.1, `第 ${n + 1} 页白底深色字：深色像素 ${(100 * dark / gray.data.length).toFixed(2)}%`);
+  }
+  // 第 3 页：文字层的页，角上 1 英寸的印章蒙版不是扫描页；第 4 页：每英寸 36 像素的整页蒙版是底纹
+  assert(!pages[2].scan && (pages[2].masks?.length ?? 0) === 1 && pages[2].spans.length === 2, "印章照旧是蒙版，文字照读");
+  assert(!pages[3].scan && (pages[3].masks?.length ?? 0) === 1, "36 dpi 的整页蒙版不当扫描页");
+  // 第 6 页与第 1 页看起来一样（位取反、/Decode [1 0]）：交给扫描层的像素逐个相同，没有重复取反
+  const a = decodeGrayPng(Buffer.from(pages[0].images[0].png)), b = decodeGrayPng(Buffer.from(pages[5].images[0].png));
+  eq(`${a.w}x${a.h}`, `${b.w}x${b.h}`, "两页扫描图一样大");
+  let differ = 0;
+  for (let i = 0; i < a.data.length; i++) if (a.data[i] !== b.data[i]) differ++;
+  eq(differ, 0, "两页扫描图的像素逐个相同");
+  // 第 7 页：文字层只有页码，正文在图里（文字层与图里的字各是各的），按扫描页拆块
+  assert(pages[6].scan?.separateText && (pages[6].scan?.textBlocks?.blocks.length ?? 0) >= 2, "只有页码可选的扫描页拆块");
+  // 第 8 页：整页大小的蒙版被取景框裁得只剩一角，不当扫描页
+  assert(!pages[7].scan && (pages[7].masks?.length ?? 0) === 1, "被裁得只剩一角的整页蒙版仍是蒙版");
+
+  const { data, report } = await pdfToDocx(pdf, { mode: "flow", scanBlocks: true });
+  eq(JSON.stringify(report.scanPages?.blocks), "[1,2,5,6,7]", `扫描页报告给应用：${JSON.stringify(report.scanPages)}`);
+  eq(JSON.stringify(report.scanPages?.text), "[]", "没有一页当成文字画在扫描图上");
+  const xml = new ZipPackage(data).readText("word/document.xml");
+  const blocks = [...xml.matchAll(/pdf2word-text (\d+)\.\d+/g)].map((m) => +m[1]);
+  assert(blocks.filter((p) => p === 1).length >= 3 && blocks.some((p) => p === 2) && blocks.filter((p) => p === 5).length >= 2,
+    `三页都拆成文字块：${blocks.join(",")}`);
+  assert(xml.includes("Signed for and on behalf of the Company."), "第 3 页的文字在");
+  // 第 7 页的页码：原样放进自己的文本框（pdf2word-native 7.1），只出现一次
+  eq((xml.match(/- 7 -/g) ?? []).length, 1, "页码保留一次");
+  assert(/name="pdf2word-native 7\.1"/.test(xml), "页码在自己的文本框里");
+});
+
+await test("封面居中、靠右的行（cover-center.pdf）：版心被一页超宽的表格撑宽时，按正文栏判断居中、靠右，中轴与右界原样保留；另设页边距的封面上共用一条中轴的几行也居中；缩进一栏里自成一段的末行、地址行、签署栏、两侧留白相差 5 pt 的单行仍左对齐", async () => {
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const pdf = await fixture("cover-center.pdf");
+  const text = (p: string) => (p.match(/<w:t[^>]*>[^<]*<\/w:t>/g) ?? []).map((t) => t.replace(/<[^>]+>/g, "")).join("").replace(/&amp;/g, "&");
+  for (const mode of ["flow", "exact"] as const) {
+    const { data, report } = await pdfToDocx(pdf, { mode });
+    eq(report.textCoverage, 1, `${mode}：文字完整`);
+    const xml = new ZipPackage(data).readText("word/document.xml");
+    // 各节页边距相同：左 70 pt，右界 542 pt（被第 3 页的表格撑宽）
+    const mar = [...xml.matchAll(/<w:pgMar w:top="\d+" w:right="(\d+)" w:bottom="\d+" w:left="(\d+)"/g)].map((m) => [+m[1], +m[2]]);
+    const pgW = +(xml.match(/<w:pgSz w:w="(\d+)"/)?.[1] ?? 0);
+    assert(mar.length > 0 && mar.every(([r, l]) => r === mar[0][0] && l === mar[0][1]), `${mode}：各节页边距相同：${JSON.stringify(mar)}`);
+    const [mr, ml] = mar[0];
+    const paras = xml.replace(/<w:tbl>[\s\S]*?<\/w:tbl>/g, "").match(/<w:p[ >][\s\S]*?<\/w:p>/g) ?? [];
+    const find = (t: string) => {
+      const p = paras.find((x) => text(x).trim() === t);
+      assert(p, `${mode}：有一段“${t}”：${JSON.stringify(paras.map(text).filter(Boolean))}`);
+      const jc = p!.match(/<w:jc w:val="(\w+)"\/>/)?.[1] ?? "left";
+      const indL = +(p!.match(/<w:ind [^>]*w:left="(-?\d+)"/)?.[1] ?? 0), indR = +(p!.match(/<w:ind [^>]*w:right="(-?\d+)"/)?.[1] ?? 0);
+      return { jc, axis: (ml + indL + pgW - mr - indR) / 40, right: (pgW - mr - indR) / 20 };
+    };
+    // 第 1 页：标题、当事人、“– and –”、日期居中，中轴 297.85 pt；“Execution Copy”靠右，右界 525.7 pt
+    for (const t of ["SUBSCRIPTION AGREEMENT", "AMONG", "NORTHWIND EDUCATION GROUP LIMITED", "THE ENTITIES LISTED IN SCHEDULE I-A",
+      "LARKSPUR EDUCATION INVESTMENTS I, L.P.", "– and –", "D. E. SHORE COMPOSITE INVESTMENTS ASIA 8 (CAYMAN) LIMITED", "DATED AS OF JANUARY 18, 2012"]) {
+      const p = find(t);
+      eq(p.jc, "center", `${mode}：“${t}”居中`);
+      assert(Math.abs(p.axis - 297.85) <= 1, `${mode}：“${t}”的中轴在 297.85 pt：${p.axis}`);
+    }
+    const ec = find("Execution Copy");
+    eq(ec.jc, "right", `${mode}：“Execution Copy”靠右`);
+    assert(Math.abs(ec.right - 525.7) <= 1, `${mode}：“Execution Copy”的右界在 525.7 pt：${ec.right}`);
+    // 第 4 页：按 288 pt 中轴居中的三行
+    for (const t of ["EXHIBIT A", "Form of Director Indemnification Agreement", "for the Series B Director"]) {
+      const p = find(t);
+      eq(p.jc, "center", `${mode}：“${t}”居中`);
+      assert(Math.abs(p.axis - 288) <= 1, `${mode}：“${t}”的中轴在 288 pt：${p.axis}`);
+    }
+    // 反例：地址行、签署栏、独自一行但两侧留白相差 5 pt 的说明不居中；缩进一栏里排满到右界的定义条款行不靠右
+    for (const t of ["35/F, Harbour Tower", "3 Garden Road", "Central, Hong Kong", "By: ______________________", "Name: Jane Doe",
+      "Amounts are stated in United States dollars."]) eq(find(t).jc, "left", `${mode}：“${t}”仍左对齐`);
+    assert(!paras.some((p) => /DESCO LLC/.test(text(p)) && /<w:jc w:val="right"\/>/.test(p)), `${mode}：排满到右界的定义条款行不靠右`);
+    // 第 3 页页首接排的末行“and the Restated M&A;”两侧留白相差不到 1 pt，以分号结尾：不居中
+    // （可编辑排版并进上一页的那一段，逐行一致模式自成一段）
+    assert(!paras.some((p) => text(p).includes("and the Restated M&A;") && /<w:jc w:val="center"\/>/.test(p)), `${mode}：接排的末行不居中`);
+  }
+});
+
 await test("浮动图片的段落相对位置从段落顶部（含段前距）量起", async () => {
   const { writeDocx } = await import("../src/services/pdfConvert/docxWriter.js");
   const { encodePng } = await import("../src/services/pdfConvert/extract.js");

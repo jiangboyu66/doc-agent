@@ -277,6 +277,50 @@ function cropPixels(d: { data: Uint8Array | Uint8ClampedArray; w: number; h: num
   return { data: out, w, h, ch: d.ch };
 }
 
+/**
+ * 铺满页面的 1 位图像蒙版 → 单通道灰度位图（墨色取填充色的亮度，其余为白）。扫描仪（eCopy 等）常把黑白扫描页写成
+ * /ImageMask：整页扫描的判定原先只在普通图像的分支里，这样的页 0 段、0 张图（研发测试包 10 号股东协议，2026-11-30）。
+ * 只认整页扫描，判据与图像分支相同：放置成水平或竖直、覆盖页面（或横竖互换的页面）宽高的 85% 以上；另要每英寸至少
+ * 50 像素、墨色不浅于亮度 200。其他蒙版（公式、符号、印章、底纹）返回 null，照旧按蒙版合成。
+ * 蒙版的约定与 compositeMasks 相同：位为 0 处着色（pdf.js 已按 /Decode 统一）。
+ */
+export function maskAsScan(img: any, corners: Array<[number, number]>, pageW: number, pageH: number, fill: string,
+  clip?: { x0: number; y0: number; x1: number; y1: number }): { data: Uint8Array; w: number; h: number; ch: 1 } | null {
+  const w = img?.width | 0, h = img?.height | 0;
+  if (w <= 0 || h <= 0 || !(img?.data instanceof Uint8Array || img?.data instanceof Uint8ClampedArray)) return null;
+  const rb = Math.ceil(w / 8);
+  if (img.data.length < rb * h) return null;
+  const [o, a, b] = corners;
+  const U = [a[0] - o[0], a[1] - o[1]], V = [b[0] - o[0], b[1] - o[1]];
+  const lu = Math.hypot(U[0], U[1]), lv = Math.hypot(V[0], V[1]);
+  if (lu < 1e-6 || lv < 1e-6) return null;
+  const flat = Math.abs(U[1]) <= 0.01 * lu && Math.abs(V[0]) <= 0.01 * lv;
+  const swap = Math.abs(U[0]) <= 0.01 * lu && Math.abs(V[1]) <= 0.01 * lv;
+  if (!flat && !swap) return null;
+  const xs = corners.map((c) => c[0]), ys = corners.map((c) => c[1]);
+  const bw = Math.max(...xs) - Math.min(...xs), bh = Math.max(...ys) - Math.min(...ys);
+  // 覆盖面按看得见的部分算：放置框与取景框（clip）、页面的交集。一张整页大小的蒙版被裁得只剩一角时，看得见的只是一小块
+  const vx = Math.min(Math.max(...xs), clip?.x1 ?? Infinity, pageW) - Math.max(Math.min(...xs), clip?.x0 ?? -Infinity, 0);
+  const vy = Math.min(Math.max(...ys), clip?.y1 ?? Infinity, pageH) - Math.max(Math.min(...ys), clip?.y0 ?? -Infinity, 0);
+  const swapped = (bw >= 0.85 * pageH && bh >= 0.85 * pageW) && !(bw >= 0.85 * pageW && bh >= 0.85 * pageH);
+  // 横竖互换的页面（页面框弄反了）只看放置框；其余按看得见的部分
+  const covers = swapped || (vx >= 0.85 * pageW && vy >= 0.85 * pageH);
+  if (!covers) return null;
+  // 与图像分支一样只看是否铺满页面，不设像素门槛（150 dpi 的 A4 只有 217 万像素）；但每英寸不到 50 像素的
+  // 蒙版是拉大的图案或底纹，不是能读的扫描页
+  const [pw, ph] = flat ? [bw, bh] : [bh, bw];
+  if ((w * 72) / pw < 50 || (h * 72) / ph < 50) return null;
+  const col = /^[0-9a-f]{6}$/i.test(fill) ? fill : "000000";
+  const ink = Math.round(0.299 * parseInt(col.slice(0, 2), 16) + 0.587 * parseInt(col.slice(2, 4), 16) + 0.114 * parseInt(col.slice(4, 6), 16));
+  if (ink > 200) return null; // 白色或很浅的"墨"：不是扫描页
+  const out = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const row = y * rb;
+    for (let x = 0; x < w; x++) out[y * w + x] = img.data[row + (x >> 3)] & (0x80 >> (x & 7)) ? 255 : ink;
+  }
+  return { data: out, w, h, ch: 1 };
+}
+
 // ---------------------------------------------------------------------------
 
 let pdfjsPromise: Promise<any> | null = null;
@@ -376,9 +420,10 @@ async function extractPage(page: any, index: number, OPS: any, Util: any, opts: 
   const ops = await page.getOperatorList();
   const model: PageModel = { index, width: vp.width, height: vp.height, ...(rotation !== undefined ? { rotation } : {}), spans: [], segs: [], fills: [], images: [], vectorShapes: 0, rotatedText: 0, paths: [], masks: [] };
   // 铺满页面的黑白扫描图（只有一张时）：像素留到文字读完
-  let scanned: { gray: { data: Uint8Array | Uint8ClampedArray; w: number; h: number }; box: { x0: number; y0: number; x1: number; y1: number }; image: ImageBox } | null = null;
+  // 在 placeImage 里赋值：用类型断言声明，免得 TypeScript 把它收窄成 null
+  let scanned = null as { gray: { data: Uint8Array | Uint8ClampedArray; w: number; h: number }; box: { x0: number; y0: number; x1: number; y1: number }; image: ImageBox } | null;
   let scanPages = 0;
-  let lone: { gray: { data: Uint8Array | Uint8ClampedArray; w: number; h: number }; image: ImageBox } | null = null;
+  let lone = null as { gray: { data: Uint8Array | Uint8ClampedArray; w: number; h: number }; image: ImageBox } | null;
 
   // ---------- 操作符遍历：图形、图片、文字颜色 ----------
   interface GState { ctm: M; fill: string; stroke: string; lw: number; trm: number; clip?: { x0: number; y0: number; x1: number; y1: number } }
@@ -481,6 +526,60 @@ async function extractPage(page: any, index: number, OPS: any, Util: any, opts: 
     });
   };
   const maskData = async (a: any) => (a && typeof a.data === "string" ? await getObj(String(a.data).startsWith("g_") ? page.commonObjs : page.objs, a.data) : a);
+
+  // 一张解码后的位图按当前 ctm 放到页面上：转正、按取景框裁剪、记入图片；铺满页面的单通道位图记为扫描页。
+  // 普通图像与铺满页面的 1 位图像蒙版（扫描仪常把黑白扫描页写成 /ImageMask，见 extractPage 里的蒙版分支）共用
+  const placeImage = (decoded: { data: Uint8Array | Uint8ClampedArray; w: number; h: number; ch: 1 | 3 | 4 } | null) => {
+    let dec = decoded;
+    let corners: Array<[number, number]> = [toPage(0, 0), toPage(1, 0), toPage(0, 1), toPage(1, 1)];
+    const xs = corners.map((c) => c[0]), ys = corners.map((c) => c[1]);
+    let box = { x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) };
+    // 转了 90° 的倍数、或镜像放置的图：像素按页面方向转正（见 uprightPixels），之后与正放的图一样处理
+    if (dec) {
+      const turned = uprightPixels(dec, corners);
+      if (turned) {
+        dec = turned;
+        corners = [[box.x0, box.y1], [box.x1, box.y1], [box.x0, box.y0], [box.x1, box.y0]];
+        model.turnedImages = (model.turnedImages ?? 0) + 1;
+      }
+    }
+    // 照片常以更大的尺寸放置、再用取景框裁剪（IEEE 作者照片：方形原图裁成 1 × 1.25 英寸的竖幅）。
+    // 只取取景框内可见的部分，否则图片比实际显示的大，会盖住旁边的文字、与相邻照片被误并
+    const cl = gs.clip;
+    if (dec && cl && box.x1 - box.x0 > 2 && box.y1 - box.y0 > 2) {
+      const vis = { x0: Math.max(box.x0, cl.x0), y0: Math.max(box.y0, cl.y0), x1: Math.min(box.x1, cl.x1), y1: Math.min(box.y1, cl.y1) };
+      if (vis.x1 - vis.x0 <= 2 || vis.y1 - vis.y0 <= 2) return; // 完全被裁掉
+      const axisAligned = Math.abs(corners[1][1] - corners[0][1]) < 0.05 && Math.abs(corners[2][0] - corners[0][0]) < 0.05;
+      const cut = vis.x0 - box.x0 > 0.5 || box.x1 - vis.x1 > 0.5 || vis.y0 - box.y0 > 0.5 || box.y1 - vis.y1 > 0.5;
+      if (axisAligned && cut) {
+        // 页面坐标 → 图像单位方块：u 向右、v 向上；像素行从上到下
+        const [ox, oy] = corners[0], du = corners[1][0] - ox, dv = corners[2][1] - oy;
+        const us = [(vis.x0 - ox) / du, (vis.x1 - ox) / du].sort((a, b) => a - b);
+        const vs = [(vis.y0 - oy) / dv, (vis.y1 - oy) / dv].sort((a, b) => a - b);
+        const c0 = Math.max(0, Math.floor(us[0] * dec.w + 1e-6)), c1 = Math.min(dec.w, Math.ceil(us[1] * dec.w - 1e-6));
+        const r0 = Math.max(0, Math.floor((1 - vs[1]) * dec.h + 1e-6)), r1 = Math.min(dec.h, Math.ceil((1 - vs[0]) * dec.h - 1e-6));
+        if (c1 - c0 >= 1 && r1 - r0 >= 1) {
+          dec = cropPixels(dec, c0, r0, c1, r1);
+          box = vis;
+        }
+      }
+    }
+    const png = dec && { png: encodePng(dec.w, dec.h, dec.data, dec.ch), w: dec.w, h: dec.h };
+    if (png && box.x1 - box.x0 > 2 && box.y1 - box.y0 > 2) {
+      const im: ImageBox = { ...box, png: png.png, pxW: png.w, pxH: png.h };
+      model.images.push(im);
+      // 铺满页面的单通道位图（黑白扫描）：留着像素，等文字读完后把它拆开；一页有两张以上（上下拼条）的不拆
+      const straight = Math.abs(corners[1][1] - corners[0][1]) < 0.05 && Math.abs(corners[2][0] - corners[0][0]) < 0.05 && corners[1][0] > corners[0][0] && corners[2][1] < corners[0][1];
+      if (dec!.ch === 1 && straight && box.x1 - box.x0 >= 0.85 * model.width && box.y1 - box.y0 >= 0.85 * model.height) {
+        scanPages++;
+        scanned = scanPages === 1 ? { gray: { data: dec!.data, w: dec!.w, h: dec!.h }, box, image: im } : null;
+      } else if (dec!.ch === 1 && straight && box.x1 - box.x0 >= 0.85 * model.height && box.y1 - box.y0 >= 0.85 * model.width) {
+        // 铺满"横竖互换的页面"的扫描图：页面框可能弄反了，读完整页再看（见页末）
+        lone = { gray: { data: dec!.data, w: dec!.w, h: dec!.h }, image: im };
+      }
+    } else if (!png) model.vectorShapes++;
+  };
+
 
   for (let i = 0; i < ops.fnArray.length; i++) {
     const fn = ops.fnArray[i];
@@ -589,7 +688,15 @@ async function extractPage(page: any, index: number, OPS: any, Util: any, opts: 
       }
       case OPS.paintFormXObjectEnd: gs = stack.pop() ?? gs; break;
       case OPS.paintImageMaskXObject: {
-        try { addMask(gs.ctm, await maskData(args[0])); } catch { /* 忽略损坏的蒙版 */ }
+        try {
+          const data = await maskData(args[0]);
+          // 铺满页面的 1 位图像蒙版就是一页黑白扫描（eCopy 等扫描软件把每页写成 /ImageMask，填充色即墨色）：
+          // 按扫描图处理，否则它只会被当成公式蒙版合成成图，整页既不进扫描层、也不做文字识别，转换结果 0 段落
+          // （研发测试包 10 号股东协议，2026-11-30）
+          const scan = maskAsScan(data, [toPage(0, 0), toPage(1, 0), toPage(0, 1), toPage(1, 1)], model.width, model.height, gs.fill, gs.clip);
+          if (scan) placeImage(scan);
+          else addMask(gs.ctm, data);
+        } catch { /* 忽略损坏的蒙版 */ }
         break;
       }
       case OPS.paintImageMaskXObjectGroup: {
@@ -610,54 +717,7 @@ async function extractPage(page: any, index: number, OPS: any, Util: any, opts: 
       case OPS.paintImageXObject:
       case OPS.paintInlineImageXObject: {
         const img = fn === OPS.paintInlineImageXObject ? args[0] : await getObj(String(args[0]).startsWith("g_") ? page.commonObjs : page.objs, args[0]);
-        let dec = decodeImage(img);
-        let corners: Array<[number, number]> = [toPage(0, 0), toPage(1, 0), toPage(0, 1), toPage(1, 1)];
-        const xs = corners.map((c) => c[0]), ys = corners.map((c) => c[1]);
-        let box = { x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) };
-        // 转了 90° 的倍数、或镜像放置的图：像素按页面方向转正（见 uprightPixels），之后与正放的图一样处理
-        if (dec) {
-          const turned = uprightPixels(dec, corners);
-          if (turned) {
-            dec = turned;
-            corners = [[box.x0, box.y1], [box.x1, box.y1], [box.x0, box.y0], [box.x1, box.y0]];
-            model.turnedImages = (model.turnedImages ?? 0) + 1;
-          }
-        }
-        // 照片常以更大的尺寸放置、再用取景框裁剪（IEEE 作者照片：方形原图裁成 1 × 1.25 英寸的竖幅）。
-        // 只取取景框内可见的部分，否则图片比实际显示的大，会盖住旁边的文字、与相邻照片被误并
-        const cl = gs.clip;
-        if (dec && cl && box.x1 - box.x0 > 2 && box.y1 - box.y0 > 2) {
-          const vis = { x0: Math.max(box.x0, cl.x0), y0: Math.max(box.y0, cl.y0), x1: Math.min(box.x1, cl.x1), y1: Math.min(box.y1, cl.y1) };
-          if (vis.x1 - vis.x0 <= 2 || vis.y1 - vis.y0 <= 2) { dec = null; break; } // 完全被裁掉
-          const axisAligned = Math.abs(corners[1][1] - corners[0][1]) < 0.05 && Math.abs(corners[2][0] - corners[0][0]) < 0.05;
-          const cut = vis.x0 - box.x0 > 0.5 || box.x1 - vis.x1 > 0.5 || vis.y0 - box.y0 > 0.5 || box.y1 - vis.y1 > 0.5;
-          if (axisAligned && cut) {
-            // 页面坐标 → 图像单位方块：u 向右、v 向上；像素行从上到下
-            const [ox, oy] = corners[0], du = corners[1][0] - ox, dv = corners[2][1] - oy;
-            const us = [(vis.x0 - ox) / du, (vis.x1 - ox) / du].sort((a, b) => a - b);
-            const vs = [(vis.y0 - oy) / dv, (vis.y1 - oy) / dv].sort((a, b) => a - b);
-            const c0 = Math.max(0, Math.floor(us[0] * dec.w + 1e-6)), c1 = Math.min(dec.w, Math.ceil(us[1] * dec.w - 1e-6));
-            const r0 = Math.max(0, Math.floor((1 - vs[1]) * dec.h + 1e-6)), r1 = Math.min(dec.h, Math.ceil((1 - vs[0]) * dec.h - 1e-6));
-            if (c1 - c0 >= 1 && r1 - r0 >= 1) {
-              dec = cropPixels(dec, c0, r0, c1, r1);
-              box = vis;
-            }
-          }
-        }
-        const png = dec && { png: encodePng(dec.w, dec.h, dec.data, dec.ch), w: dec.w, h: dec.h };
-        if (png && box.x1 - box.x0 > 2 && box.y1 - box.y0 > 2) {
-          const im: ImageBox = { ...box, png: png.png, pxW: png.w, pxH: png.h };
-          model.images.push(im);
-          // 铺满页面的单通道位图（黑白扫描）：留着像素，等文字读完后把它拆开；一页有两张以上（上下拼条）的不拆
-          const straight = Math.abs(corners[1][1] - corners[0][1]) < 0.05 && Math.abs(corners[2][0] - corners[0][0]) < 0.05 && corners[1][0] > corners[0][0] && corners[2][1] < corners[0][1];
-          if (dec!.ch === 1 && straight && box.x1 - box.x0 >= 0.85 * model.width && box.y1 - box.y0 >= 0.85 * model.height) {
-            scanPages++;
-            scanned = scanPages === 1 ? { gray: { data: dec!.data, w: dec!.w, h: dec!.h }, box, image: im } : null;
-          } else if (dec!.ch === 1 && straight && box.x1 - box.x0 >= 0.85 * model.height && box.y1 - box.y0 >= 0.85 * model.width) {
-            // 铺满"横竖互换的页面"的扫描图：页面框可能弄反了，读完整页再看（见页末）
-            lone = { gray: { data: dec!.data, w: dec!.w, h: dec!.h }, image: im };
-          }
-        } else if (!png) model.vectorShapes++;
+        placeImage(decodeImage(img));
         break;
       }
     }

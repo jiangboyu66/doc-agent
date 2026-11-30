@@ -624,7 +624,8 @@ interface ScanPlan {
  */
 function planScanPages(pages: PageModel[]): Map<PageModel, ScanPlan> {
   const plans = new Map<PageModel, ScanPlan>();
-  const cand = pages.filter((pg) => pg.scan && pg.images.includes(pg.scan.image) && pg.spans.some((sp) => sp.text.trim() && !sp.img));
+  // 文字层与图里的字各是各的页（scan.separateText）不在其中：它是没读出来的扫描页，正文在图里（见 scanLayer.splitScan）
+  const cand = pages.filter((pg) => pg.scan && !pg.scan.separateText && pg.images.includes(pg.scan.image) && pg.spans.some((sp) => sp.text.trim() && !sp.img));
   // 页眉页脚位置上的块：整块在第一行文字之上（且在页面顶部 10% 内），或在最后一行文字之下（且在底部 8% 内）
   const strips = new Map<PageModel, Set<ScanPiece>>();
   for (const pg of cand) {
@@ -1014,6 +1015,64 @@ const isCentered = (l: Line, r: Region) => {
 };
 const isRight = (l: Line, r: Region) => r.x1 - l.x1 <= 3 && l.x0 - r.x0 > 0.2 * (r.x1 - r.x0);
 
+/**
+ * 正文栏：正文满行（宽度不小于版心六成）的右边界取占多数的那一条（两端对齐的正文都排到这里），左边界沿用版心。
+ * 版心按全部内容的边界算，个别页超宽的表格会把它撑宽（2026-11-30 认购协议：第 41 页的表格伸到 542 pt，正文满行
+ * 到 525.7 pt）：封面上按正文栏居中的“SUBSCRIPTION AGREEMENT”“DATED AS OF …”、右上角靠右的“Execution Copy”
+ * 按撑宽的版心判断既不居中也不靠右，写成左对齐加左缩进，译文长短一变就偏到一边。和版心没有差别时返回 undefined
+ */
+function textColumn(lines: Line[], left: number, right: number): Region | undefined {
+  const width = right - left;
+  const long = lines.filter((l) => l.x1 - l.x0 >= 0.6 * width && l.x0 >= left - 1 && l.x1 <= right + 1);
+  if (long.length < 8) return undefined;
+  const ends = long.map((l) => l.x1).sort((a, b) => a - b);
+  let best = 0, at = 0;
+  for (let i = 0, j = 0; i < ends.length; i++) {
+    while (ends[i] - ends[j] > 2) j++;
+    if (i - j + 1 > best) { best = i - j + 1; at = median(ends.slice(j, i + 1)); }
+  }
+  if (best < Math.max(8, 0.25 * long.length) || right - at <= 3 || at - left < 0.5 * width) return undefined;
+  return { x0: left, x1: at };
+}
+
+/**
+ * 自成一段的单行，与紧挨着的上一段或下一段（上下两行行距以内）的相邻一行起点相同（相差 1 pt 以内）：一栏文字里
+ * 自成一段的末行（定义条款缩进一栏的“and the Restated M&A;”）、地址行。它们碰巧两侧留白相近也不是居中
+ */
+function flushLines(groups: Array<{ lines: Line[] }>): Set<Line> {
+  const out = new Set<Line>();
+  groups.forEach((g, i) => {
+    if (g.lines.length !== 1) return;
+    const l = g.lines[0];
+    const near = [groups[i - 1]?.lines.at(-1), groups[i + 1]?.lines[0]].filter((n): n is Line => !!n);
+    if (near.some((n) => Math.abs(n.x0 - l.x0) <= 1 && Math.abs(n.baseline - l.baseline) <= 2.5 * Math.max(n.size, l.size))) out.add(l);
+  });
+  return out;
+}
+
+/**
+ * 一页上共用一条中轴的单行：三行以上各自成段、中心相差不超过 1.5 pt、起点各不相同（相差 6 pt 以上），都不贴着左右边界，
+ * 中轴离版心中线不远——封面的标题、当事人、“– and –”、日期。逐行看可能因为版心不对称而不算居中（封面另设了页边距、
+ * 正文栏判断不出来时），一组共用中轴的行就是居中排的。起点相同的一列（签署栏、缩进的条目）不算
+ */
+function centeredStacks(groups: Array<{ lines: Line[] }>, r: Region, flush: Set<Line>): Map<Line, number> | undefined {
+  const W = r.x1 - r.x0, rc = (r.x0 + r.x1) / 2;
+  const cand = groups.filter((g) => g.lines.length === 1).map((g) => g.lines[0]).filter((l) =>
+    !flush.has(l) && !hasBigGap(l) && !contentsLine(l) && l.x0 - r.x0 > Math.max(4, 0.04 * W) && r.x1 - l.x1 > Math.max(4, 0.04 * W))
+    .map((l) => ({ l, c: (l.x0 + l.x1) / 2 })).sort((a, b) => a.c - b.c);
+  const out = new Map<Line, number>();
+  for (let i = 0; i < cand.length;) {
+    let j = i;
+    while (j + 1 < cand.length && cand[j + 1].c - cand[i].c <= 1.5) j++;
+    const run = cand.slice(i, j + 1);
+    const axis = run.reduce((a, x) => a + x.c, 0) / run.length;
+    const x0s = run.map((x) => x.l.x0);
+    if (run.length >= 3 && Math.max(...x0s) - Math.min(...x0s) > 6 && Math.abs(axis - rc) <= 0.15 * W) for (const x of run) out.set(x.l, axis);
+    i = j + 1;
+  }
+  return out.size ? out : undefined;
+}
+
 /** 行尾是引导点和页码的行（目录的一条）："Section 1.1. Definitions……1""第一章 总则 · · · · · ii" */
 const CONTENTS_END = /\s*(?:[.·…]\s?){4,}\s*(\d{1,4}|[ivxlcdm]{1,7})\s*$/i;
 const contentsLine = (l: Line) => CONTENTS_END.test(l.spans.map((sp) => sp.text).join(""));
@@ -1387,6 +1446,14 @@ interface Ctx {
   pitch?: Map<number, number>;
   /** 逐行一致模式：本页页首锚点段落上的文本框（排不进文字流原位置的行放在这里） */
   boxes?: NonNullable<Para["textBoxes"]>;
+  /** 版心（全部内容的边界）与正文栏（正文满行的主流左右边界）：版心被个别超宽的表格、页码撑宽时，
+   *  居中、右对齐按正文栏判断（见 textColumn） */
+  body?: Region;
+  col?: Region;
+  /** 本页一组共用一条中轴的单行（封面的标题、当事人、日期）：行 → 中轴横坐标（见 centeredStacks） */
+  axes?: Map<Line, number>;
+  /** 与上一段或下一段相邻的行同一起点的单行（一栏文字里自成一段的末行、地址行）：不按正文栏判断居中 */
+  flush?: Set<Line>;
 }
 
 const pitchKey = (size: number) => Math.round(size * 2) / 2;
@@ -1458,9 +1525,22 @@ function buildPara(lines: Line[], r: Region, blockEdge: number, ctx: Ctx): Para 
   // 会被当成居中（2026-11-26 WO2017038541A1：全书 57 段正文居中，译文换行后整段居中排）。单独一行满到所在文字块
   // 右边界（附近 3 行以上同起点、同右界）的，也是正文
   const columnText = lines.length >= 2 ? leftSpread <= 3 : blockEdge < r.x1 - 1 && Math.abs(first.x1 - blockEdge) <= 1.5 && first.x1 - first.x0 > 0.6 * W;
-  if (((lines.every((l) => isCentered(l, r)) && !columnText) || centeredBlock) && !lines.some((l) => hasBigGap(l))) align = "center";
+  // 版心被撑宽时也按正文栏判断居中、靠右（见 textColumn）；一页上共用中轴的一组单行是居中的（见 centeredStacks）。
+  // 正文栏的边界就是正文满行的边界，真正居中的行两侧留白相差不到 2 pt；容差放宽到版心那样，缩进一栏里碰巧两侧
+  // 留白相近的末行（定义条款“and the Restated M&A;”，相差 3.7 pt）、地址行（“Central, Hong Kong”，相差 10 pt）
+  // 会被当成居中。靠右只认短行（“Execution Copy”、日期），缩进一栏里排满到右界的一行不是靠右
+  const col = ctx.col && ctx.body && Math.abs(r.x0 - ctx.body.x0) < 0.5 && Math.abs(r.x1 - ctx.body.x1) < 0.5 ? ctx.col : undefined;
+  const colW = col ? col.x1 - col.x0 : 0;
+  // 与相邻一段同起点的单行（见 flushLines）不算居中；按正文栏判断时，以分号、逗号、冒号结尾的行是一句话的中间
+  // （跨页接排的末行“and the Restated M&A;”），也不算
+  const centredIn = (l: Line) => !ctx.flush?.has(l) && (isCentered(l, r) ||
+    (!!col && !/[;,:；，：]\s*$/.test(l.spans.map((sp) => sp.text).join("")) && l.x0 - col.x0 > Math.max(4, 0.04 * colW) &&
+      Math.abs((l.x0 - col.x0) - (col.x1 - l.x1)) <= 2));
+  const rightIn = (l: Line) => isRight(l, r) || (!!col && isRight(l, col) && l.x1 - l.x0 < 0.5 * colW);
+  const stacked = !!ctx.axes && lines.every((l) => ctx.axes!.has(l));
+  if (((lines.every(centredIn) && !columnText) || centeredBlock || stacked) && !lines.some((l) => hasBigGap(l))) align = "center";
   else if (lines.length >= 2 && isJustified(lines, paraRight)) align = "both";
-  else if (lines.every((l) => isRight(l, r)) && !lines.some((l) => hasBigGap(l)) && (lines.length === 1 || leftSpread > 3)) align = "right";
+  else if (lines.every(rightIn) && !lines.some((l) => hasBigGap(l)) && (lines.length === 1 || leftSpread > 3)) align = "right";
 
   let indLeft = 0, firstLine = 0, indRight = 0;
   const tabs: TabStop[] = [];
@@ -1480,6 +1560,15 @@ function buildPara(lines: Line[], r: Region, blockEdge: number, ctx: Ctx): Para 
   } else if (r.cell && r.overhang && ctx.mode === "exact") {
     // 居中：两侧对称地伸入边距，居中位置不变
     indLeft = indRight = -r.overhang;
+  } else if (align === "center" && !r.cell) {
+    // 居中的中轴落在原文各行的中心：中轴偏离区域中线时（版心被撑宽、封面另设页边距），一侧加缩进把中线移过去，
+    // 译文变长变短都绕原来的中轴居中。缩进后放不下原文最宽的一行时不移
+    const shift = cMean - (r.x0 + r.x1) / 2;
+    const widest = Math.max(...lines.map((l) => l.x1 - l.x0));
+    if (Math.abs(shift) > 1 && W - 2 * Math.abs(shift) >= widest + 2) {
+      if (shift > 0) indLeft = 2 * shift;
+      else indRight = -2 * shift;
+    }
   }
   // 逐行一致模式：行尾已由换行符固定，左对齐段落向右留出越界余量不会改变排版，只会防止因字宽差异导致的意外折行
   if (ctx.mode === "exact" && align === "left" && r.overhang && indRight === 0) indRight = -r.overhang;
@@ -1671,7 +1760,11 @@ function layoutLines(lines: Line[], r: Region, cursor: number, ctx: Ctx, floats?
       lines = lines.filter((l) => !minor.has(l));
     }
   }
-  for (const { lines: group, edge } of groupParagraphs(lines, r, ctx)) {
+  const groups = groupParagraphs(lines, r, ctx);
+  const outerAxes = ctx.axes, outerFlush = ctx.flush;
+  ctx.flush = flushLines(groups);
+  ctx.axes = centeredStacks(groups, r, ctx.flush);
+  for (const { lines: group, edge } of groups) {
     const p = buildPara(group, r, edge, ctx);
     const top = group[0].baseline - baselineOffset(p.lineHeight, p.size);
     p.spaceBefore = Math.max(0, top - cursor);
@@ -1697,6 +1790,8 @@ function layoutLines(lines: Line[], r: Region, cursor: number, ctx: Ctx, floats?
     paras.push(p);
     cursor = Math.max(cursor, top) + p.lineHeight * group.length;
   }
+  ctx.axes = outerAxes;
+  ctx.flush = outerFlush;
   return { paras, cursor };
 }
 
@@ -2520,7 +2615,9 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
       const bg: ImageBox = { ...whole, png: blocks.background, role: "scan", pageNo: pg.index + 1 };
       scanStats.blockPages.push(pg.index + 1);
       scanStats.textBlocks += blocks.blocks.length;
-      return { pg, tables: [], free: [], rules: [], figures: [], frames: [], bgs: bgs.map((im) => (im === whole ? bg : im)), formLines: undefined as Line[] | undefined, scanBlocks: blocks.blocks.map((b, k) => scanBlockBox(b, pg.index + 1, k + 1)) };
+      // 文字层里另外加的字（页码、页眉）：不在扫描图里，各按原位置放进自己的文本框，照原样保留（见 nativeTextBoxes）
+      const native = pg.scan!.separateText ? nativeTextBoxes(pg) : [];
+      return { pg, tables: [], free: [], rules: [], figures: [], frames: [], bgs: bgs.map((im) => (im === whole ? bg : im)), formLines: undefined as Line[] | undefined, scanBlocks: [...blocks.blocks.map((b, k) => scanBlockBox(b, pg.index + 1, k + 1)), ...native] };
     }
     // 没有文字层、看得出是成行文字的扫描页：整页图标上页码，调用方识别出文字后可以替换
     if (opts.unread?.has(pg.index)) for (const im of bgs) { im.role = "page"; im.pageNo = pg.index + 1; }
@@ -2700,6 +2797,8 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
   // 底边距留得尽量小：每页都以分页开始，多出的空间不会被使用，但能吸收排版误差，避免页脚被挤到下一页
   const marginBottom = Math.max(2, Math.min(14, pageH - Math.max(...(bottoms.length ? bottoms : [pageH - 72])) - 4));
   const body: Region = { x0: left, x1: right, overhang: Math.max(0, Math.min(36, pageW - right - 4)) };
+  ctx.body = body;
+  ctx.col = textColumn(pre.flatMap((x) => buildLines(x.free)), left, right);
 
   const blocks: Block[] = [];
   const stats = { pages: pages.length, paragraphs: 0, tables: 0, images: 0, vectorShapes: 0, rotatedText: 0, columnPages: 0, figures: 0, equations: 0 };
@@ -3918,6 +4017,29 @@ function scanBlockBox(b: ScanTextBlock, page: number, no: number): NonNullable<P
   // 调用方回填译文、接续跨栏的段落时要用的版面信息（见 cli/pdf2word.ts 的契约）
   const descr = JSON.stringify({ col: b.col, band: b.band, ...(b.furniture ? { furniture: true } : {}), lines: b.lines, size: b.size, pitch: Math.round(b.pitch * 100) / 100, align: b.align });
   return { x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0, para, wrap: true, name: `pdf2word-block ${page}.${no}`, descr };
+}
+
+/**
+ * 扫描页上另外加的文字层（页码、页眉，scan.separateText）：同一基线的文字片段并成一行，每行一个原位文本框，框里是文字本身
+ * （不是图），翻译时与扫描块一样原位替换。名字 pdf2word-native N.K，调用方不必识别
+ */
+function nativeTextBoxes(pg: PageModel): NonNullable<Para["textBoxes"]> {
+  const real = pg.spans.filter((sp) => sp.text.trim() && !sp.img).sort((a, b) => a.baseline - b.baseline || a.x0 - b.x0);
+  const lines: Span[][] = [];
+  for (const sp of real) {
+    const last = lines[lines.length - 1];
+    if (last && Math.abs(last[0].baseline - sp.baseline) <= 0.3 * sp.size) last.push(sp);
+    else lines.push([sp]);
+  }
+  return lines.map((line, k) => {
+    const x0 = Math.min(...line.map((sp) => sp.x0)), x1 = Math.max(...line.map((sp) => sp.x1));
+    const y0 = Math.min(...line.map((sp) => sp.top)), y1 = Math.max(...line.map((sp) => sp.bottom));
+    const size = line[0].size;
+    const runs: Run[] = line.map((sp, i) => ({ text: (i ? " " : "") + sp.text.trim(), font: sp.font, size: sp.size, bold: sp.bold, italic: sp.italic, color: sp.color }));
+    const para: Para = { kind: "p", runs, align: "left", indLeft: 0, indRight: 0, firstLine: 0, spaceBefore: 0, lineHeight: Math.max(y1 - y0, 1.15 * size), tabs: [], size };
+    // 框比字略宽：Word 量出的字宽与 PDF 的稍有出入，框紧了会折行
+    return { x: x0, y: y0, w: x1 - x0 + 0.6 * size, h: y1 - y0, para, wrap: true, name: `pdf2word-native ${pg.index + 1}.${k + 1}` };
+  });
 }
 
 const TINY = 1;
