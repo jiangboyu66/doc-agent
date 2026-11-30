@@ -899,7 +899,20 @@ async function extractPage(page: any, index: number, OPS: any, Util: any, opts: 
   }
   if (scanned) {
     const split = splitScan(scanned.gray, scanned.box, model.spans.map((sp) => ({ x0: sp.x0, y0: sp.top, x1: sp.x1, y1: sp.bottom, text: sp.text, baseline: sp.baseline, size: sp.size })), { blocks: opts.scanBlocks });
-    if (split) model.scan = { ...split, image: scanned.image };
+    if (split) {
+      // 文字层两段数字之间、只在图里的小数点（"12 5" → "12.5"）：写回文字层（点已从格线图上抹掉）。同一段里的从后往前改
+      for (const pt of [...(split.formPoints ?? [])].sort((a, b) => b.text - a.text || b.at - a.at)) {
+        const sp = model.spans[pt.text];
+        if (!sp) continue;
+        sp.text = sp.text.slice(0, pt.at) + "." + sp.text.slice(pt.at + (pt.replace ? 1 : 0));
+        if (!pt.replace) {
+          if (sp.natural !== undefined) sp.natural += 0.278 * sp.size;
+          if (pt.at >= sp.text.trimEnd().length - 1) sp.x1 = Math.max(sp.x1, pt.x1);
+        }
+        sp.wordW = measureWord(sp.text, sp.font, sp.bold, sp.italic, sp.size) ?? sp.wordW;
+      }
+      model.scan = { ...split, image: scanned.image };
+    }
   }
   return model;
 }

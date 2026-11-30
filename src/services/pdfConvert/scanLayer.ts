@@ -37,6 +37,12 @@ export interface FormRule { x0: number; y0: number; x1: number; y1: number }
 export const ruleYAt = (r: FormRule, x: number): number => (r.x1 === r.x0 ? r.y0 : r.y0 + ((r.y1 - r.y0) * (x - r.x0)) / (r.x1 - r.x0));
 /** 竖线在 y 处的横坐标 */
 export const ruleXAt = (r: FormRule, y: number): number => (r.y1 === r.y0 ? r.x0 : r.x0 + ((r.x1 - r.x0) * (y - r.y0)) / (r.y1 - r.y0));
+/**
+ * 文字层两段数字之间、只在扫描图里的小数点（"12" ▪ "5"）：放回文字层的哪一处。text 是传给 splitScan 的 texts 的下标，
+ * at 是那段文字里的位置，replace：那里原有的空格换成 "."（文字层把点的位置当成了词间空格），否则在 at 处插入 "."；
+ * x1：点的右端（点接在一段文字后面时，那段文字延长到这里）
+ */
+export interface ScanPoint { text: number; at: number; replace: boolean; x1: number }
 
 export interface ScanSplit {
   pieces: ScanPiece[];
@@ -71,6 +77,12 @@ export interface ScanSplit {
   formHRules?: FormRule[];
   /** 表单页留在格线图里的字形块（复选框、类别栏的 "A"、没能取出的符号）：文字框不能并过、伸过它们 */
   formMarks?: Array<{ x0: number; y0: number; x1: number; y1: number }>;
+  /**
+   * 表单页上文字层两段数字之间、只在图里的小数点（见 ScanPoint）：调用方把 "." 写回文字层，点已从 formWords 的 background
+   * 上抹掉。原来小点只接到取出来的词上，两边都是文字层的字时它留在格线图里，文字换了位置后它留在原处，导出的数是 "12 5"
+   * （2026-11-29 复核）
+   */
+  formPoints?: ScanPoint[];
   /**
    * 没有文字层、看得出是文字的页（splitScan 的 opts.blocks）：文字按栏、按段分成的块，每块从位图上裁成一张图，留给调用方识别；
    * background 是抹掉这些字之后的整页位图（PNG，与原图同样大小）：附图、条码、表格线和附图框里的标注留着。
@@ -296,6 +308,49 @@ export function splitScan(gray: Gray, box: Box, texts: TextBox[], opts: { blocks
     return best;
   };
   /**
+   * 文字层两段数字之间、落在基线上的小点（"12" ▪ "5"、"29" ▪ "09"）：识别漏掉的小数点、日期的点，放回文字层的哪一处（ScanPoint）；
+   * 不是的返回 null。点在基线上（下沿在基线附近、上沿低于字高的三分之一），左右两边各是一个数字、与点相距不到半个字：
+   *   - 两段文字之间：左边一段以数字结尾、右边一段以数字开头，在同一条基线上——接在左边一段的末尾；
+   *   - 一段文字里（文字层把两边的数字合成了一项，点的位置成了词间空格 "12 5"，或者没有空格 "125"）：按字宽估出各字的位置，
+   *     点落在"数字 空格 数字"的空格上或两个数字之间，而且附近（半个字以内）只有这一处——空格换成 "."，或者插入 "."。
+   * 在半高的点（"・"）、两边不是数字的、位置说不准的（附近有两处都像）都不算，点照旧留在图里
+   */
+  const charEm = (ch: string) => (/[0-9]/.test(ch) ? 0.556 : /[\s.,:;'|!ijlI]/.test(ch) ? 0.278 : /[ftr()[\]-]/.test(ch) ? 0.333
+    : /[mwMW]/.test(ch) ? 0.833 : /[A-Z]/.test(ch) ? 0.667 : /[\u3000-\u9fff\uff00-\uffef]/.test(ch) ? 1 : 0.556);
+  const pointAt = (b: Box): ScanPoint | null => {
+    const cx = (b.x0 + b.x1) / 2;
+    for (const t of real) {
+      const size = t.size, base = t.baseline;
+      if (b.y1 < base - 0.2 * size || b.y1 > base + 0.15 * size || b.y0 < base - 0.35 * size) continue;
+      const text = t.text.trimEnd();
+      if (b.x0 >= t.x1 - 0.05 * size) {
+        // 两段文字之间
+        if (!/[0-9]$/.test(text) || b.x0 - t.x1 > 0.5 * size) continue;
+        const right = real.some((u) => u !== t && /^[0-9]/.test(u.text.trimStart()) && Math.abs(u.baseline - base) <= 0.2 * size
+          && u.x0 - b.x1 >= -0.05 * size && u.x0 - b.x1 <= 0.5 * size);
+        if (right) return { text: texts.indexOf(t), at: text.length, replace: false, x1: b.x1 };
+        continue;
+      }
+      if (cx <= t.x0 || cx >= t.x1) continue;
+      // 一段文字里：按字宽比例估出每个字的起止
+      const ems = [...t.text].map(charEm), total = ems.reduce((a, e) => a + e, 0);
+      const scale = (t.x1 - t.x0) / total;
+      const chars = [...t.text];
+      const found: Array<{ at: number; replace: boolean; x: number }> = [];
+      let pos = t.x0;
+      for (let k = 0; k < chars.length - 1; k++) {
+        const end = pos + ems[k] * scale;
+        if (/[0-9]/.test(chars[k]) && chars[k + 1] === " " && /[0-9]/.test(chars[k + 2] ?? "")) found.push({ at: k + 1, replace: true, x: end + (ems[k + 1] * scale) / 2 });
+        else if (/[0-9]/.test(chars[k]) && /[0-9]/.test(chars[k + 1])) found.push({ at: k + 1, replace: false, x: end });
+        pos = end;
+      }
+      const near = found.filter((f) => Math.abs(f.x - cx) <= 0.5 * size);
+      if (near.length !== 1) continue;
+      return { text: texts.indexOf(t), at: near[0].at, replace: near[0].replace, x1: b.x1 };
+    }
+    return null;
+  };
+  /**
    * 紧跟在同一行一段文字右边、落在基线上的小字形（逗号、句点）：那一行的基线和字号；不是的返回 null。
    * 文字层漏掉的句中、句末标点（"Industries▣"、"29▣"）留在格线图里时，同一格的字合成一个框、词距收紧以后，它就离开了
    * 原来那个词，孤零零地留在格的右边；它又被当成留在图里的字形，前面的词在它那里被切成另一个框，日期 "2003. 08. 29" 断成
@@ -384,14 +439,25 @@ export function splitScan(gray: Gray, box: Box, texts: TextBox[], opts: { blocks
       if (m.length === 1 && hollowBox(m[0])) continue;
       take.push({ b, m, line: near.line });
     }
-    // 句点、小数点：挨着取出的词（同一行、横向相距不超过 2 pt、在词的下半部）就跟它一起取出
+    // 句点、小数点：挨着取出的词（同一行、横向相距不超过 2 pt、在词的下半部）就跟它一起取出；两边都是文字层的数字的，
+    // 作为 "." 写回文字层（见 pointAt）
+    const points: ScanPoint[] = [];
     for (const sp of specks) {
       const cy = (sp.y0 + sp.y1) / 2;
       const host = take.find(({ b }) => cy >= b.y0 + 0.4 * (b.y1 - b.y0) && cy <= b.y1 + 1 && Math.max(b.x0 - sp.x1, sp.x0 - b.x1) <= 2);
-      if (!host) continue;
-      host.b = { x0: Math.min(host.b.x0, sp.x0), y0: host.b.y0, x1: Math.max(host.b.x1, sp.x1), y1: Math.max(host.b.y1, sp.y1) };
+      if (host) {
+        host.b = { x0: Math.min(host.b.x0, sp.x0), y0: host.b.y0, x1: Math.max(host.b.x1, sp.x1), y1: Math.max(host.b.y1, sp.y1) };
+        lifted[sp.id] = 1;
+        continue;
+      }
+      const cx = (sp.x0 + sp.x1) / 2;
+      if (!frames.some((p) => cx >= p.x0 && cx <= p.x1 && cy >= p.y0 && cy <= p.y1)) continue;
+      const point = pointAt(sp);
+      if (!point || point.text < 0 || points.some((p) => p.text === point.text && p.at === point.at)) continue;
+      points.push(point);
       lifted[sp.id] = 1;
     }
+    if (points.length) split.formPoints = points;
     for (const { b, m, line } of take) {
       out.push(cut(b, "glyphs", m.length, line));
       for (const o of m) lifted[o.id] = 1;
@@ -409,8 +475,8 @@ export function splitScan(gray: Gray, box: Box, texts: TextBox[], opts: { blocks
       marks.push(b);
     }
     split.formMarks = marks;
-    if (out.length) {
-      // 抹掉取出来的词：只抹这些连通块自己的像素
+    if (out.length || points.length) {
+      // 抹掉取出来的词（和写回文字层的小数点）：只抹这些连通块自己的像素
       const cleared = Uint8Array.from(data);
       for (let y = 0; y < h; y++) {
         const row = y * w, gr = Math.floor(y / f) * gw;

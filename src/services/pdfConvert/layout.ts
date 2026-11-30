@@ -2013,15 +2013,27 @@ function lineBoxes(l: Line, ctx: Ctx, form?: FormSplit): NonNullable<Para["textB
     let w = gl.x1 - gl.x0 + 6;
     if (form) {
       // 框宽到这一格的右边为止（下一个框、竖线、留在图里的字形），不贴着原文的字宽：字体换了、译文长了都不折行、不被裁掉
-      // （原来 "JP 2014-239384" 的框只有原文那么宽，LibreOffice 在 "-" 后折行，"239384" 被框高裁掉）
+      // （原来 "JP 2014-239384" 的框只有原文那么宽，LibreOffice 在 "-" 后折行，"239384" 被框高裁掉）。
+      // 框不伸过这道边界：原来取"原文字宽 + 6"与到边界的宽中大的一个，字排到格边时框伸过竖线、压进下一格（2026-11-29 复核）；
+      // 字排满到边界的，框就是原文那么宽。放不下的字下面另外收紧
       const mid = (l.top + l.bottom) / 2;
       const stops = [form.right, ...(groups[gi + 1] ? [groups[gi + 1][0].x0] : []),
         ...form.rules.filter((r) => r.y0 <= mid && r.y1 >= mid && ruleXAt(r, mid) > gl.x1 - 0.5).map((r) => ruleXAt(r, mid)),
         ...form.marks.filter((m) => m.x0 > gl.x1 - 0.5 && m.y0 < l.bottom && m.y1 > l.top).map((m) => m.x0)];
-      w = Math.max(w, Math.min(...stops) - 1.5 - gl.x0);
+      const room = Math.min(...stops) - gl.x0;
+      w = Math.max(room - 1.5, Math.min(room, gl.x1 - gl.x0));
     }
     const p = buildPara([gl], { x0: gl.x0, x1: gl.x0 + w }, gl.x0 + w, ctx);
     p.align = "left"; p.indLeft = 0; p.indRight = 0; p.firstLine = 0; p.tabs = [];
+    if (form) {
+      // 放不下（Word 字体的字宽加词间的普通空格比框宽）：按差值收紧字距，每字最多 1 pt，框不加宽、不伸过边界。
+      // 两种排版模式都做（逐行一致模式另有 lineFits 的同样校验，取两者紧的一个）
+      const m = lineMeasure(gl);
+      if (m && m.chars && m.word > w - 0.3) {
+        const v = Math.max(-1, Math.floor(((w - 0.3 - m.word) / m.chars) * 20) / 20);
+        for (const r of p.runs) if (!r.tab && !r.br) r.lineSpacing = Math.min(r.lineSpacing ?? 0, v);
+      }
+    }
     // 行高按最大的字号：混排的大字（叠在 "input image" 后面的 9 pt "："）超过固定行高时 Word 改用"最小值"行距，文字下沉
     const big = Math.max(gl.size, ...g.filter((sp) => sp.text.trim() && !sp.img).map((sp) => sp.size));
     const lh = big * 1.17;

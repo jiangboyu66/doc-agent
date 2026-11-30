@@ -2385,6 +2385,61 @@ await test("线框测线（traceRules）：0°、0.5°、1° 的横线（抗锯�
   eq(traceRules(d, W0, H0, box, frames, "h", 40).length, 1, "42 pt 的线算");
 });
 
+await test("扫描表单的格（scan-cells.pdf）：竖线先查——两边只隔 6、12、13 pt 的字都分框，框不伸过竖线；横线两边对齐的空隙不是一列、同一格里的才是；竖线的长短按最后一个有墨迹的像素量；文字层两段数字之间的小数点写回文字；识别层的上下标有正例也有反例", async () => {
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
+  const pdf = await fixture("scan-cells.pdf");
+  const [pg] = await extractPdf(pdf, { scanBlocks: true });
+  const K = 150 / 72;
+  // 竖线：x=300 的竖笔 27 像素（13 pt，接缺口的空白不算长度）不到 14 pt 的门槛；x=400 的短竖线从第 708 到第 749 个像素
+  const rules = (pg.scan?.formRules ?? []).map((r) => ({ x: (r.x0 + r.x1) / 2, y0: r.y0, y1: r.y1 }));
+  assert(!rules.some((r) => Math.abs(r.x - 300) < 3), `13 pt 的竖笔不是竖线：${JSON.stringify(rules.map((r) => [Math.round(r.x), Math.round(r.y0), Math.round(r.y1)]))}`);
+  const short = rules.find((r) => Math.abs(r.x - 400) < 2);
+  assert(short && Math.abs(short.y0 - 708 / K) < 0.05 && Math.abs(short.y1 - 750 / K) < 0.05, `短竖线的两端是第一个、最后一个有墨迹的像素：${JSON.stringify(short)}`);
+  // 小数点：两处写回文字层（一段文字里的、两段文字之间的），在半高的点不写
+  eq((pg.scan?.formPoints ?? []).length, 2, `写回两个小数点：${JSON.stringify(pg.scan?.formPoints)}`);
+  const bg = decodeGrayPng(pg.scan!.formWords!.background);
+  const inkAt = (x: number, y: number) => bg.data[Math.round(y * K) * bg.w + Math.round(x * K)] < 128;
+  const dots = pg.spans.filter((sp) => /^(Value 12|Depth 7|Ratio 34)/.test(sp.text));
+  eq(dots.map((sp) => sp.text).sort().join(" | "), "Depth 7. | Ratio 34 6 to 1 | Value 12.5 mm", "文字层里的数（点写在 7 后面，右边一段 \"25 m\" 是另一项）");
+  // 写回的点从格线图上抹掉了；在半高的点留在图里
+  const value = pg.spans.find((sp) => sp.text === "Value 12.5 mm")!, ratio = pg.spans.find((sp) => sp.text.startsWith("Ratio 34"))!;
+  const scan = (x0: number, x1: number, y0: number, y1: number) => { for (let y = y0; y <= y1; y += 0.4) for (let x = x0; x <= x1; x += 0.4) if (inkAt(x, y)) return true; return false; };
+  assert(!scan(value.x0, value.x1, 403, 405.5), "Value 12.5 的点已从格线图上抹掉");
+  assert(scan(ratio.x0, ratio.x1, 400.5, 402.5), "Ratio 34 后在半高的点留在图里");
+
+  const { data, report } = await pdfToDocx(pdf, { mode: "flow", scanBlocks: true });
+  eq(report.textCoverage, 1, "文字完整性");
+  const xml = new ZipPackage(data).readText("word/document.xml");
+  const boxes = [...xml.matchAll(/<wp:anchor (?:(?!<wp:anchor )[\s\S])*?<wp:positionH relativeFrom="page"><wp:posOffset>(-?\d+)<\/wp:posOffset>(?:(?!<wp:anchor )[\s\S])*?<wp:positionV relativeFrom="page"><wp:posOffset>(-?\d+)<\/wp:posOffset>(?:(?!<wp:anchor )[\s\S])*?<wp:extent cx="(\d+)"(?:(?!<wp:anchor )[\s\S])*?<w:txbxContent>([\s\S]*?)<\/w:txbxContent>/g)]
+    .map((m) => ({ x: +m[1] / 12700, y: +m[2] / 12700, r: (+m[1] + +m[3]) / 12700, inner: m[4], text: m[4].replace(/<[^>]+>/g, "") }))
+    .sort((a, b) => a.y - b.y || a.x - b.x);
+  const row = (y0: number, y1: number) => boxes.filter((b) => b.y > y0 && b.y < y1);
+  // 第 1 格：四个框，每框的文字、左边和右边都按格（右边不伸过竖线 200 / 330 / 460、外框 545）
+  const cells = row(85, 100);
+  eq(cells.map((b) => b.text).join(" | "), "Cell one | Cell two ends here | Cell three ends | Cell four", "竖线两边只隔 6、12、13 pt 的字都分框");
+  const left = [0, 203, 336, 466.5];
+  for (const [k, edge] of [200, 330, 460, 545].entries()) {
+    const b = cells[k];
+    assert(b.r <= edge - 1 && b.r > edge - 2, `第 ${k + 1} 个框的右边停在竖线 ${edge} 前 1.5 pt：${b.r.toFixed(2)}`);
+    if (k) assert(Math.abs(b.x - left[k]) < 0.05, `第 ${k + 1} 个框在原位：${b.x}`);
+  }
+  // 上下标：化学式下标、幂、脚注号是上下标；比标题略小、基线略低的 INID 代码不是
+  const sub = row(130, 145)[0].inner, sup = row(146, 160)[0].inner, note = row(161, 175)[0].inner, inid = row(176, 190)[0].inner;
+  assert(/<w:vertAlign w:val="subscript"\/><\/w:rPr><w:t[^>]*>2<\/w:t>/.test(sub), `H₂O 的 2 是下标：${sub.replace(/<[^>]+>/g, "")}`);
+  assert(/<w:vertAlign w:val="superscript"\/><\/w:rPr><w:t[^>]*>3<\/w:t>/.test(sup), "10³ 的 3 是上标");
+  assert(/<w:vertAlign w:val="superscript"\/><\/w:rPr><w:t[^>]*>1<\/w:t>/.test(note), "脚注号 1 是上标");
+  assert(!inid.includes("w:vertAlign"), "INID 代码 (51) 不是上下标");
+  // 横线上下两格：空隙同起同止也不是一列，每行一个框；同一格里的两行，空隙同起同止是一列，每行两个框
+  eq(row(205, 215).map((b) => b.text).join(" | "), "1111 2222 5555 6666", "横线上面一格的一行不切开");
+  eq(row(235, 245).map((b) => b.text).join(" | "), "3333 4444 7777 8888", "横线下面一格的一行不切开");
+  const same = row(265, 290);
+  eq(same.map((b) => `${b.text}@${b.x.toFixed(1)}`).join(" | "), "1111 2222@60.0 | 5555 6666@160.0 | 3333 4444@60.0 | 7777 8888@160.0", "同一格里成列的两行各两个框");
+  // 小数点：框里是 "12.5"、"7.25"，在半高的点不当小数点
+  eq(row(390, 400).map((b) => b.text).join(" | "), "Value 12.5 mm | Ratio 34 6 to 1", "一段文字里的小数点写回");
+  eq(row(405, 415).map((b) => b.text).join(" | "), "Depth 7.25 m", "两段文字之间的小数点写回");
+});
+
 await test("浮动图片的段落相对位置从段落顶部（含段前距）量起", async () => {
   const { writeDocx } = await import("../src/services/pdfConvert/docxWriter.js");
   const { encodePng } = await import("../src/services/pdfConvert/extract.js");
@@ -2395,10 +2450,32 @@ await test("浮动图片的段落相对位置从段落顶部（含段前距）�
     pageW: 595, pageH: 842, margins: { top: 72, bottom: 72, left: 70, right: 70 }, blocks: [para], finalSection: { cols: 1, colWidths: [455], colGap: 0 },
     bodyFont: "Arial", bodySize: 10, stats: { pages: 1, paragraphs: 1, tables: 0, images: 1, vectorShapes: 0, rotatedText: 0, columnPages: 0, figures: 0, equations: 0 }, rasterText: "", mode: "flow",
   };
-  const xml = new ZipPackage(writeDocx(model, "t")).readText("word/document.xml");
+  const docx = writeDocx(model, "t");
+  const xml = new ZipPackage(docx).readText("word/document.xml");
   const v = Number(/<wp:positionV relativeFrom="paragraph"><wp:posOffset>(-?\d+)</.exec(xml)?.[1]);
   eq(v, Math.round(7 * 12700), "段前距 12、图片比第一行高 5：从段落顶部量是 7 pt");
   assert(xml.includes('<wp:wrapSquare wrapText="bothSides"/>'), "四周型环绕");
+  // 渲染出来的位置（有 LibreOffice 时）：图片的上沿在页边距 72 + 7 = 79 pt、左边在 70 + 230 = 300 pt；
+  // 第一行的字在段前距之后（字的基线在 72 + 12 之下），图片比这一行高——只核对 XML 的数值看不出读者看到的位置
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
+  const run = promisify(execFile);
+  const soffice = process.env.SOFFICE_PATH || "soffice";
+  if (await run(soffice, ["--version"]).then(() => true, () => false)) {
+    const dir = await fs.mkdtemp(path.join(tmp, "float-"));
+    const f = path.join(dir, "float.docx");
+    await fs.writeFile(f, docx);
+    await run(soffice, ["--headless", "--convert-to", "pdf", "--outdir", dir, f], { timeout: 120000 }).catch(() => {});
+    const out = await fs.readFile(path.join(dir, "float.pdf")).catch(() => null);
+    assert(out, "LibreOffice 没有渲染出 PDF");
+    const [rendered] = await extractPdf(out);
+    const [picture] = rendered.images;
+    assert(picture, "渲染结果里有图片");
+    assert(Math.abs(picture.y0 - 79) < 1 && Math.abs(picture.x0 - 300) < 1 && Math.abs(picture.y1 - picture.y0 - 50) < 1, `图片渲染在 (300, 79)、高 50：${JSON.stringify([picture.x0, picture.y0, picture.x1, picture.y1])}`);
+    const line = rendered.spans.find((sp) => sp.text.includes("beside"));
+    assert(line && line.baseline > 84 && line.baseline < 84 + 12 && line.x1 < picture.x0, `文字在段前距之后、图片左边：${JSON.stringify(line && [line.x0, line.baseline, line.x1])}`);
+  }
 });
 
 await test("没有文字层的扫描专利（scan-turned.pdf，US20040163766A1 的 incoPat 文本）：转 90° 放的附图页转正、整页保留；页面框与扫描图横竖互换的页按扫描图的大小和方向转；文字页（scanBlocks）按栏、按段分成原位文本框——块图只有本块的字、底图抹掉这些字、附图留在底图上，两者拼回去就是原扫描图", async () => {
