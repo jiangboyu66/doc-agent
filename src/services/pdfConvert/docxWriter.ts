@@ -7,7 +7,8 @@
 
 import { createZip } from "../../documents/docx/zip.js";
 import type { Block, Border, Cell, DocModel, HeaderSet, Para, Run, SectionProps, Table } from "./layout.js";
-import type { ImageBox } from "./extract.js";
+import type { ImageBox, VectorPath } from "./extract.js";
+import type { DiagramPlan } from "./diagram.js";
 
 const tw = (pt: number) => Math.round(pt * 20); // twips
 const emu = (pt: number) => Math.round(pt * 12700);
@@ -23,6 +24,8 @@ const NS =
   'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" ' +
   'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" ' +
   'xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" mc:Ignorable="w14"';
+/** 关系图页的 Word 组合（wpg）：只在有这种页时声明，没有关系图的文件与以前逐字节相同 */
+const NS_WPG = ' xmlns:wpg="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"';
 
 /** Word 突出显示（w:highlight）的颜色 */
 const HIGHLIGHT: Record<string, string> = {
@@ -237,6 +240,76 @@ class Writer {
     );
   }
 
+  /**
+   * 关系图页（diagram.ts）：整页一个 Word 组合（pdf2word-diagram N），以页面绝对坐标定位、不参与文字环绕。
+   * 组合里先按原绘制顺序放每一条矢量路径（自定义几何：直线、贝塞尔曲线、闭合；填充、描边颜色与不透明度、线宽、虚线、线端、转角），
+   * 再放原位文本框（pdf2word-label N.K）：按框宽折行、不随文字长高（a:noAutofit）——组合里的框长高会压到旁边的图形，
+   * 放不下时由调用方缩小字号
+   */
+  private diagram(d: DiagramPlan): string {
+    const id = this.drawingId++;
+    const cx = emu(d.width), cy = emu(d.height);
+    const kids: string[] = [];
+    d.shapes.forEach((v) => kids.push(this.vectorShape(v)));
+    for (const b of d.boxes) {
+      const sid = this.drawingId++;
+      kids.push(
+        `<wps:wsp><wps:cNvPr id="${sid}" name="${esc(b.name)}" descr="${escAttr(b.descr)}"/><wps:cNvSpPr txBox="1"/>` +
+        `<wps:spPr><a:xfrm><a:off x="${emu(b.x)}" y="${emu(b.y)}"/><a:ext cx="${Math.max(1, emu(b.w))}" cy="${Math.max(1, emu(b.h))}"/></a:xfrm>` +
+        `<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/><a:ln><a:noFill/></a:ln></wps:spPr>` +
+        `<wps:txbx><w:txbxContent>${b.paras.map((p) => this.para(p)).join("")}</w:txbxContent></wps:txbx>` +
+        `<wps:bodyPr rot="0" vert="horz" wrap="square" lIns="0" tIns="0" rIns="0" bIns="0" anchor="${b.anchor}" anchorCtr="0"><a:noAutofit/></wps:bodyPr></wps:wsp>`,
+      );
+    }
+    return (
+      `<w:r><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="${251650000 + id}" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">` +
+      `<wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionH>` +
+      `<wp:positionV relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionV>` +
+      `<wp:extent cx="${cx}" cy="${cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/>` +
+      `<wp:docPr id="${id}" name="pdf2word-diagram ${d.page}"/><wp:cNvGraphicFramePr/>` +
+      `<a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"><wpg:wgp><wpg:cNvGrpSpPr/>` +
+      `<wpg:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/><a:chOff x="0" y="0"/><a:chExt cx="${cx}" cy="${cy}"/></a:xfrm></wpg:grpSpPr>` +
+      `${kids.join("")}</wpg:wgp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>`
+    );
+  }
+
+  /** 组合里的一条矢量路径：自定义几何，坐标相对图形左上角（EMU） */
+  private vectorShape(v: VectorPath): string {
+    const id = this.drawingId++;
+    const x0 = v.x0, y0 = v.y0;
+    const cx = Math.max(1, emu(v.x1 - v.x0)), cy = Math.max(1, emu(v.y1 - v.y0));
+    const pt = (x: number, y: number) => `<a:pt x="${Math.min(cx, Math.max(0, emu(x - x0)))}" y="${Math.min(cy, Math.max(0, emu(y - y0)))}"/>`;
+    const cmds = v.d.map((c) =>
+      c[0] === "M" ? `<a:moveTo>${pt(c[1], c[2])}</a:moveTo>`
+        : c[0] === "L" ? `<a:lnTo>${pt(c[1], c[2])}</a:lnTo>`
+          : c[0] === "C" ? `<a:cubicBezTo>${pt(c[1], c[2])}${pt(c[3], c[4])}${pt(c[5], c[6])}</a:cubicBezTo>`
+            : "<a:close/>").join("");
+    const color = (c: string, alpha?: number) => `<a:solidFill><a:srgbClr val="${c}">${alpha !== undefined ? `<a:alpha val="${Math.round(Math.max(0, Math.min(1, alpha)) * 100000)}"/>` : ""}</a:srgbClr></a:solidFill>`;
+    const fill = v.fill ? color(v.fill, v.fillAlpha) : "<a:noFill/>";
+    let ln = "<a:ln><a:noFill/></a:ln>";
+    if (v.stroke) {
+      const w = Math.max(0.25, v.lw);
+      // 虚线：线段、间隔按线宽的千分之一百分比（100000 = 一倍线宽）；长度为 0 的线段（圆头点线）取一点点长度
+      let dash = "";
+      if (v.dash?.length) {
+        const arr = v.dash.length % 2 ? [...v.dash, ...v.dash] : v.dash;
+        const pct = (x: number) => Math.max(1, Math.round((x / w) * 100000));
+        const ds: string[] = [];
+        for (let k = 0; k + 1 < arr.length; k += 2) ds.push(`<a:ds d="${pct(arr[k])}" sp="${pct(arr[k + 1])}"/>`);
+        dash = `<a:custDash>${ds.join("")}</a:custDash>`;
+      }
+      const cap = v.cap === 1 ? ' cap="rnd"' : v.cap === 2 ? ' cap="sq"' : ' cap="flat"';
+      const join = v.join === 1 ? "<a:round/>" : v.join === 2 ? "<a:bevel/>" : '<a:miter lim="800000"/>';
+      ln = `<a:ln w="${emu(w)}"${cap}>${color(v.stroke, v.strokeAlpha)}${dash}${join}</a:ln>`;
+    }
+    return (
+      `<wps:wsp><wps:cNvPr id="${id}" name="图形 ${id}"/><wps:cNvSpPr/>` +
+      `<wps:spPr><a:xfrm><a:off x="${emu(x0)}" y="${emu(y0)}"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm>` +
+      `<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="r" b="b"/><a:pathLst><a:path w="${cx}" h="${cy}"${v.fill ? "" : ' fill="none"'}${v.stroke ? "" : ' stroke="0"'}>${cmds}</a:path></a:pathLst></a:custGeom>` +
+      `${fill}${ln}</wps:spPr><wps:bodyPr/></wps:wsp>`
+    );
+  }
+
   private sectPr(s: SectionProps, continuous: boolean): string {
     const m = this.m;
     // 每一节都显式引用页眉页脚（与继承等效；浏览器预览只认本节的引用）；起始页码只在第一节；
@@ -281,7 +354,7 @@ class Writer {
     // 固定行距会裁掉比行高更高的内容（首字母、行内公式图片）：这种段落改用"最小值"，行高不变、内容不被裁
     // 文字块的原图（pdf2word-text）一律按"最小值"：单行块的图与行距差不多高，按固定行距会被裁掉（表格里的数值、页眉整块不见了）
     const tall = !p.tiny && p.runs.some((r) => (r.img ? r.img.role === "text" || (r.img.y1 - r.img.y0) * (r.imgScale ?? 1) > p.lineHeight : !r.tab && !r.br && !!r.text.trim() && r.size > 1.08 * p.lineHeight));
-    ppr.push(p.inlineImages?.length
+    ppr.push(p.inlineImages?.length || p.autoLine
       ? `<w:spacing w:before="${tw(p.spaceBefore)}" w:after="0" w:line="240" w:lineRule="auto"/>`
       : `<w:spacing w:before="${tw(p.spaceBefore)}" w:after="0" w:line="${Math.max(20, tw(p.lineHeight))}" w:lineRule="${tall ? "atLeast" : "exact"}"/>`);
     const ind: string[] = [];
@@ -307,6 +380,7 @@ class Writer {
       body.push(this.inlineImage(img));
     }
     for (const sh of p.shapes ?? []) body.push(this.shape(sh));
+    if (p.diagram) body.push(this.diagram(p.diagram));
     for (const tb of p.textBoxes ?? []) body.push(this.textBox(tb));
     for (const r of p.runs) body.push(this.run(r));
     const pid = (this.paraSeq++).toString(16).toUpperCase().padStart(8, "0");
@@ -349,7 +423,7 @@ class Writer {
     });
     // 表格不能作为 body 的最后一个元素之前的节尾；Word 要求 body 以段落或 sectPr 结束
     if (this.m.blocks[this.m.blocks.length - 1]?.kind === "table") out.push(this.para({ kind: "p", runs: [], align: "left", indLeft: 0, indRight: 0, firstLine: 0, spaceBefore: 0, lineHeight: 1, tabs: [], tiny: true, size: 1 }));
-    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<w:document ${NS}><w:body>${out.join("")}${this.sectPr(this.m.finalSection, this.m.blocks.some((b) => b.kind === "p" && !!b.sectionEnd) && !this.m.finalSection.restart && !this.m.finalSection.frontStart && !this.m.finalSection.newPage)}</w:body></w:document>`;
+    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<w:document ${NS}${this.m.blocks.some((b) => b.kind === "p" && !!b.diagram) ? NS_WPG : ""}><w:body>${out.join("")}${this.sectPr(this.m.finalSection, this.m.blocks.some((b) => b.kind === "p" && !!b.sectionEnd) && !this.m.finalSection.restart && !this.m.finalSection.frontStart && !this.m.finalSection.newPage)}</w:body></w:document>`;
   }
 
   styles(): string {

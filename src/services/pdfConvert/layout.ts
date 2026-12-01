@@ -16,6 +16,7 @@ import { romanPage, settleFurniture, toRoman, type FrontMatter, type Furniture, 
 import { measureWord } from "./fonts.js";
 import { detectDropCaps, detectEquations, detectIconPaths, detectFigures, detectImageGrids, detectMaskInk, rawBase, rasterBox, removeInside, spansText, textHighlights, type Box, type MathCtx } from "./raster.js";
 import { ruleXAt, ruleYAt, type FormRule, type ScanPiece, type ScanTextBlock } from "./scanLayer.js";
+import { planDiagram, type DiagramPlan } from "./diagram.js";
 
 export interface Run {
   text: string;
@@ -102,6 +103,10 @@ export interface Para {
   keepNext?: boolean;
   /** 页眉中的图片（徽标等）：相对页边距左边界 / 段落顶部定位，不环绕文字 */
   hfImages?: Array<{ img: ImageBox; dx: number; dy: number }>;
+  /** 单倍行距（随字号）：关系图文本框里的段落，调用方缩小字号时行距跟着变小（固定行距不变，缩了字也放不下） */
+  autoLine?: boolean;
+  /** 关系图页（diagram.ts）：整页的图形与原位文本框，写成一个以页面绝对坐标定位的 Word 组合，挂在页首锚点段落上 */
+  diagram?: DiagramPlan;
 }
 
 export interface Cell {
@@ -171,6 +176,8 @@ export interface DocModel {
      * 没保留的页眉页脚块与零散墨迹的个数，换成页码文字的页数
      */
     scan?: { textPages: number[]; formPages: number[]; blocks: number; inline: number; formWords: number; furniture: number; stray: number; pageNumbers: number; header: number; blockPages?: number[]; textBlocks?: number };
+    /** 按原页保留图形、文字放进原位文本框的关系图页（页码从 1 起）；图形、文本框的个数 */
+    diagram?: { pages: number[]; shapes: number; boxes: number };
   };
   /** 渲染为图片的区域中的文字（计入完整性校验） */
   rasterText: string;
@@ -2678,23 +2685,58 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
 
   // 扫描页的位图层（见 scanLayer.ts）：可编辑排版下，文字画在位图上面的页不把整页位图垫在文字下面
   const scanPlan = flow ? planScanPages(pages) : new Map<PageModel, ScanPlan>();
+
+  // 关系图 / 流程图页（diagram.ts）：图形按原样写成 Word 图形，文字放进原位文本框，不参与下面的分栏、表格、正文识别。
+  // 多页重复出现在页顶 / 页底同一高度的行（页眉页脚）不放进文本框，照常按页眉页脚处理
+  const diagrams = new Map<PageModel, DiagramPlan>();
+  {
+    const bandKey = (pg: PageModel, sp: Span) => {
+      if (sp.top > 0.12 * pg.height && sp.bottom < 0.88 * pg.height) return "";
+      return `${Math.round(sp.baseline / 3)}|${sp.text.replace(/\s+/g, "").replace(/\d+/g, "#")}`;
+    };
+    const seen = new Map<string, Set<number>>();
+    for (const pg of pages) for (const sp of pg.spans) {
+      const k = bandKey(pg, sp);
+      if (!k) continue;
+      if (!seen.has(k)) seen.set(k, new Set());
+      seen.get(k)!.add(pg.index);
+    }
+    for (const pg of pages) {
+      if (scanPlan.has(pg) || pageBackgrounds(pg).length || opts.unread?.has(pg.index) || !pg.vectors?.length) continue;
+      const ruled = detectTables(pg);
+      const tables: Box[] = [...ruled.tables, ...detectRuledTables(pg, ruled.used, new Set(ruled.tables.flatMap((t) => t.spans)))].map((t) => ({ x0: t.x0, y0: t.y0, x1: t.x1, y1: t.y1 }));
+      const plan = planDiagram(pg, { tables, furniture: (sp) => { const k = bandKey(pg, sp); return !!k && (seen.get(k)?.size ?? 0) >= 2; } });
+      if (plan) diagrams.set(pg, plan);
+    }
+  }
+  const diagramStats = { pages: [...diagrams.values()].map((d) => d.page), shapes: [...diagrams.values()].reduce((a, d) => a + d.shapes.length, 0), boxes: [...diagrams.values()].reduce((a, d) => a + d.boxes.length, 0) };
   const scanStats = { textPages: [] as number[], formPages: [] as number[], blocks: 0, inline: 0, formWords: 0, furniture: 0, stray: 0, pageNumbers: 0, header: 0, blockPages: [] as number[], textBlocks: 0 };
 
   // 全文共识的栏间距（与下面分栏时的共识同一做法：≥ 20% 的文字页测得出栏间距时取其中位数），释义清单检测用：
   // 本页自己测不出栏间距、却会按共识被切成两栏的释义页（LTB-07 第 7 页）
   const docGutterX = (() => {
-    const ls = pages.map((pg) => buildLines(pg.spans.filter((sp) => sp.text.trim() && !sp.img)));
+    const ls = pages.filter((pg) => !diagrams.has(pg)).map((pg) => buildLines(pg.spans.filter((sp) => sp.text.trim() && !sp.img)));
     const found = ls.filter((l) => l.length >= 6).map((l) => detectGutter(l, { x0: Math.min(...l.map((x) => x.x0)), x1: Math.max(...l.map((x) => x.x1)) }));
     const xs = found.filter((g): g is NonNullable<typeof g> => !!g).map((g) => g.x).sort((a, b) => a - b);
     return xs.length && xs.length >= 0.2 * found.length ? xs[Math.floor(xs.length / 2)] : undefined;
   })();
   // 会被切成两栏的释义清单的词条、释义起点（表格里的文字不算）
   const listCols: DefinitionCols[] = [];
-  for (const pg of pages) if (!pageBackgrounds(pg).length) detectDefinitionList(pg, new Set(detectTables(pg).tables.flatMap((t) => t.spans)), docGutterX, [], listCols);
+  for (const pg of pages) if (!pageBackgrounds(pg).length && !diagrams.has(pg)) detectDefinitionList(pg, new Set(detectTables(pg).tables.flatMap((t) => t.spans)), docGutterX, [], listCols);
 
   // 预处理：矢量图（渲染为图片）、表格、装饰线
   const pre = pages.map((pg) => {
     let figures: ImageBox[] = [];
+    // 关系图页：图形和文本框都在 diagram 里；页上的图片（徽标）按原位置放在组合上面；没放进文本框的字（页眉页脚）照常处理
+    const diagram = diagrams.get(pg);
+    if (diagram) {
+      pg.spans = pg.spans.filter((sp) => !diagram.used.has(sp));
+      // 线条、色块都在组合里：不再另画（逐行一致模式会把它们也写成图形）
+      pg.images = []; pg.segs = []; pg.fills = []; pg.paths = [];
+      // 图形都保留了：不再计入"未能转换的矢量图形"
+      pg.vectorShapes = 0;
+      return { pg, tables: [], free: pg.spans, rules: [], figures: [], frames: [], bgs: [], formLines: undefined as Line[] | undefined, scanBlocks: undefined as NonNullable<Para["textBoxes"]> | undefined, diagram };
+    }
     // 整页的扫描图 / 底图：作为页面背景单独处理，不参与图片、组图、版心的识别
     let bgs = pageBackgrounds(pg);
     if (bgs.length) { const b = new Set(bgs); pg.images = pg.images.filter((im) => !b.has(im)); }
@@ -2709,7 +2751,7 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
       scanStats.textBlocks += blocks.blocks.length;
       // 文字层里另外加的字（页码、页眉）：不在扫描图里，各按原位置放进自己的文本框，照原样保留（见 nativeTextBoxes）
       const native = pg.scan!.separateText ? nativeTextBoxes(pg) : [];
-      return { pg, tables: [], free: [], rules: [], figures: [], frames: [], bgs: bgs.map((im) => (im === whole ? bg : im)), formLines: undefined as Line[] | undefined, scanBlocks: [...blocks.blocks.map((b, k) => scanBlockBox(b, pg.index + 1, k + 1)), ...native] };
+      return { pg, tables: [], free: [], rules: [], figures: [], frames: [], bgs: bgs.map((im) => (im === whole ? bg : im)), formLines: undefined as Line[] | undefined, scanBlocks: [...blocks.blocks.map((b, k) => scanBlockBox(b, pg.index + 1, k + 1)), ...native], diagram: undefined as DiagramPlan | undefined };
     }
     // 没有文字层、看得出是成行文字的扫描页：整页图标上页码，调用方识别出文字后可以替换
     if (opts.unread?.has(pg.index)) for (const im of bgs) { im.role = "page"; im.pageNo = pg.index + 1; }
@@ -2750,7 +2792,7 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
           pg.spans = [...pg.spans, ...added];
           scanStats.formWords += added.length;
         }
-        return { pg, tables: [], free: [], rules: [], figures: [], frames: [], bgs: [bg], formLines: buildLines(pg.spans.filter((sp) => sp.text.trim())), scanBlocks: undefined as NonNullable<Para["textBoxes"]> | undefined };
+        return { pg, tables: [], free: [], rules: [], figures: [], frames: [], bgs: [bg], formLines: buildLines(pg.spans.filter((sp) => sp.text.trim())), scanBlocks: undefined as NonNullable<Para["textBoxes"]> | undefined, diagram: undefined as DiagramPlan | undefined };
       } else {
         scanStats.textPages.push(pg.index + 1);
         const real = pg.spans.filter((sp) => sp.text.trim());
@@ -2855,7 +2897,7 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
     // 删除线 / 下划线也标在表格单元格里的文字上（2026-11-26 LTB-03 附件一：表内整行删除线丢失，原来只看表格外的文字）；
     // 没对上任何文字的线照旧
     const rules = applyTextDecorations(pg.spans, pg.segs, used);
-    return { pg, tables, free, rules, figures, frames, bgs, formLines: undefined as Line[] | undefined, scanBlocks: undefined as NonNullable<Para["textBoxes"]> | undefined };
+    return { pg, tables, free, rules, figures, frames, bgs, formLines: undefined as Line[] | undefined, scanBlocks: undefined as NonNullable<Para["textBoxes"]> | undefined, diagram: undefined as DiagramPlan | undefined };
   });
 
   // 版心：全部页面的内容边界
@@ -3200,7 +3242,8 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
     }
     // 逐页保留：除了第一页，每页都从新的一页开始（按本次转换的顺序；只转换部分页时第一页不一定是原 PDF 的第 1 页）
     // 可编辑排版：整页背景（扫描页）所在的页、以及它后面的一页都从新的一页开始，否则下一页的内容会排到扫描图上
-    const bgBreak = flow && pi > 0 && (bgs.length > 0 || pre[pi - 1].bgs.length > 0);
+    // 关系图页同样独占一页（组合按页面绝对坐标定位，正文不能排到它上面）
+    const bgBreak = flow && pi > 0 && (bgs.length > 0 || pre[pi - 1].bgs.length > 0 || !!pre[pi].diagram || !!pre[pi - 1].diagram);
     // 前置部分的第一页（前面有封面）：封面一节到此结束，前置部分一节从下一页开始、按罗马数字编页；
     // 正文的第一页：前置部分一节到此结束，正文一节从下一页开始、从 1 编页（分节符本身换页，不再另加分页）
     const frontStart = !!front && pi > 0 && pi === front.first;
@@ -3219,7 +3262,7 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
     // 回到全文纸张的下一页同样另起一节。分节符本身换页，不再另加分页
     let sized = false;
     if (flow && pi > 0 && !frontStart && !bodyStart) {
-      const own = bgs.length > 0 && Math.abs(pg.width - pageW) + Math.abs(pg.height - pageH) > 0.05 * (pageW + pageH);
+      const own = (bgs.length > 0 || !!pre[pi].diagram) && Math.abs(pg.width - pageW) + Math.abs(pg.height - pageH) > 0.05 * (pageW + pageH);
       const want = own ? `${pg.width}x${pg.height}` : "";
       const have = curSection.pageW !== undefined ? `${curSection.pageW}x${curSection.pageH}` : "";
       if (want !== have) {
@@ -3232,6 +3275,12 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
     freshPage = true;
     const anchorAt = blocks.length;
     blocks.push(anchor);
+    const diagram = pre[pi].diagram;
+    if (diagram) {
+      anchor.diagram = diagram;
+      for (const im of diagram.images) { im.behind = false; anchor.images!.push(im); }
+      stats.images += diagram.images.length;
+    }
     let cursor = (flow ? mTop : marginTop) + TINY;
     if (flow) {
       hf.push({ head: floating[pi].filter((l) => l.top < pg.height / 2), foot: floating[pi].filter((l) => l.top >= pg.height / 2), imgs: [], mid: pg.height / 2 });
@@ -3646,7 +3695,7 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
       if (f) f.pageMark = true;
     }
     // 流式模式：没有挂任何东西的页首锚点段落不需要
-    if (flow && !anchor.pageBreakBefore && !anchor.images!.length && !anchor.shapes!.length && !anchor.textBoxes!.length) blocks.splice(anchorAt, 1);
+    if (flow && !anchor.pageBreakBefore && !anchor.images!.length && !anchor.shapes!.length && !anchor.textBoxes!.length && !anchor.diagram) blocks.splice(anchorAt, 1);
   }
 
   // 流式模式：合并被分栏、分页切断的段落（左栏末段 + 右栏首段、上一页末段 + 下一页首段）
@@ -3768,6 +3817,7 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
     stats: {
       ...stats, images: stats.images + iconCount, figures: figureCount, equations: equationCount, inlineMath: inlineMathCount,
       ...(scanStats.textPages.length || scanStats.formPages.length || scanStats.blockPages.length ? { scan: scanStats } : {}),
+      ...(diagramStats.pages.length ? { diagram: diagramStats } : {}),
     },
     rasterText: rasterText.join("\n"),
     mode: ctx.mode,
@@ -4244,7 +4294,7 @@ function isHeadingCandidate(p: Para, bodySize: number, bodyFont: string): boolea
 function collectParas(blocks: Block[]): Para[] {
   const out: Para[] = [];
   for (const b of blocks) {
-    if (b.kind === "p") { out.push(b); for (const t of b.textBoxes ?? []) out.push(t.para); }
+    if (b.kind === "p") { out.push(b); for (const t of b.textBoxes ?? []) out.push(t.para); for (const t of b.diagram?.boxes ?? []) out.push(...t.paras); }
     else for (const r of b.rows) for (const c of r.cells) out.push(...c.blocks);
   }
   return out;

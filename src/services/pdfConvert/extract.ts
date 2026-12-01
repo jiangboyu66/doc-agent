@@ -95,6 +95,36 @@ export interface ImageBox {
   blockNo?: number;
 }
 
+/** 每页至多记下这么多条矢量路径的几何（超出的计入 vectorsLost）：图表密集的页面上几万条曲线不必都留着 */
+export const VECTOR_CAP = 4000;
+
+/** 矢量路径的一条绘制命令（页面坐标，pt，y 向下）：移到、直线到、三次贝塞尔曲线到（两个控制点 + 终点）、闭合 */
+export type PathCmd = ["M", number, number] | ["L", number, number] | ["C", number, number, number, number, number, number] | ["Z"];
+
+/**
+ * 一次填充 / 描边的完整几何与样式（页面坐标）。关系图、流程图页按原样写成 Word 图形时用（见 diagram.ts）：
+ * 方框、底色、连线、箭头逐条保留，文字另放进原位文本框
+ */
+export interface VectorPath {
+  x0: number; y0: number; x1: number; y1: number;
+  d: PathCmd[];
+  /** 填充色 / 描边色（RRGGBB）；没有的一项不画 */
+  fill?: string;
+  stroke?: string;
+  /** 线宽（pt，已乘上变换矩阵的缩放） */
+  lw: number;
+  /** 虚线的线段与间隔（pt）；实线时省略 */
+  dash?: number[];
+  /** 线端：0 平头、1 圆头、2 方头；转角：0 尖角、1 圆角、2 斜角（PDF 的取值） */
+  cap: number;
+  join: number;
+  /** 奇偶填充规则（PDF 的 f* / B*） */
+  evenOdd?: boolean;
+  /** 填充、描边的不透明度（0–1，不透明时省略） */
+  fillAlpha?: number;
+  strokeAlpha?: number;
+}
+
 /** 一条已绘制的路径（用于识别矢量图） */
 export interface PathBox {
   x0: number; y0: number; x1: number; y1: number;
@@ -121,6 +151,10 @@ export interface PageModel {
   vectorShapes: number;
   /** 全部已绘制的路径（含曲线、斜线） */
   paths: PathBox[];
+  /** 全部已绘制路径的完整几何与样式（按绘制顺序，每页至多 VECTOR_CAP 条） */
+  vectors?: VectorPath[];
+  /** 没能记下几何的绘制：超出 VECTOR_CAP 的路径、图案 / 渐变填充（关系图页据此判断能不能按原样写成 Word 图形） */
+  vectorsLost?: number;
   /** 图像蒙版（Type 3 位图字形等） */
   masks: MaskBox[];
   rotatedText: number;
@@ -426,8 +460,12 @@ async function extractPage(page: any, index: number, OPS: any, Util: any, opts: 
   let lone = null as { gray: { data: Uint8Array | Uint8ClampedArray; w: number; h: number }; image: ImageBox } | null;
 
   // ---------- 操作符遍历：图形、图片、文字颜色 ----------
-  interface GState { ctm: M; fill: string; stroke: string; lw: number; trm: number; clip?: { x0: number; y0: number; x1: number; y1: number } }
-  let gs: GState = { ctm: [1, 0, 0, 1, 0, 0], fill: "000000", stroke: "000000", lw: 1, trm: 0 };
+  // dash / cap / join / ca / CA / pattern：只用于记下矢量路径的样式（VectorPath），不影响文字与图形的识别
+  interface GState {
+    ctm: M; fill: string; stroke: string; lw: number; trm: number; clip?: { x0: number; y0: number; x1: number; y1: number };
+    dash?: number[]; cap: number; join: number; fillAlpha: number; strokeAlpha: number; fillPattern?: boolean; strokePattern?: boolean;
+  }
+  let gs: GState = { ctm: [1, 0, 0, 1, 0, 0], fill: "000000", stroke: "000000", lw: 1, trm: 0, cap: 0, join: 0, fillAlpha: 1, strokeAlpha: 1 };
   const stack: GState[] = [];
   const textColors: Array<{ ch: string; color: string; fakeBold: boolean; adv: number; spaceBefore: number; font: string; hidden: boolean }> = [];
   const spaceEm = new Map<string, number>(); // 各字体空格的字宽（em）
@@ -448,11 +486,47 @@ async function extractPage(page: any, index: number, OPS: any, Util: any, opts: 
   };
   let curScale = 0.001;
   let pendingPath: Array<{ kind: "rect"; pts: Array<[number, number]> } | { kind: "poly"; pts: Array<[number, number]>; ctrl: Array<[number, number]>; curved: boolean; closed: boolean }> = [];
+  // 与 pendingPath 同一条路径的绘制命令（页面坐标，按原顺序）：填充 / 描边时记成 VectorPath
+  let pendingGeom: PathCmd[] = [];
+  const vectors: VectorPath[] = [];
+  let vectorsLost = 0;
 
   const toPage = (x: number, y: number) => apply(VT, ...apply(gs.ctm, x, y));
   const scale = () => Math.sqrt(Math.abs(gs.ctm[0] * gs.ctm[3] - gs.ctm[1] * gs.ctm[2])) || 1;
 
-  const paint = (stroke: boolean, fill: boolean) => {
+  // 记下这次填充 / 描边的完整几何与样式。图案、渐变填充没有单一颜色：不记填充，计入 vectorsLost
+  const keepVector = (stroke: boolean, fill: boolean, evenOdd: boolean) => {
+    const d = pendingGeom;
+    if (!d.length || (!stroke && !fill)) return;
+    if ((fill && gs.fillPattern) || (stroke && gs.strokePattern)) vectorsLost++;
+    const doFill = fill && !gs.fillPattern, doStroke = stroke && !gs.strokePattern;
+    if (!doFill && !doStroke) return;
+    if (vectors.length >= VECTOR_CAP) { vectorsLost++; return; }
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const c of d) for (let k = 1; k < c.length; k += 2) {
+      const x = c[k] as number, y = c[k + 1] as number;
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+    }
+    if (!Number.isFinite(x0)) return;
+    // 整个落在裁剪区域之外的（PowerPoint 给每个图形都套一层裁剪）：看不见，不记
+    const cl = gs.clip;
+    if (cl && (x1 < cl.x0 - 0.5 || x0 > cl.x1 + 0.5 || y1 < cl.y0 - 0.5 || y0 > cl.y1 + 0.5)) return;
+    const k = scale();
+    vectors.push({
+      x0, y0, x1, y1, d: d.slice(),
+      ...(doFill ? { fill: gs.fill } : {}), ...(doStroke ? { stroke: gs.stroke } : {}),
+      lw: Math.max(0, gs.lw * k),
+      ...(doStroke && gs.dash?.length && gs.dash.some((v) => v > 0) ? { dash: gs.dash.map((v) => v * k) } : {}),
+      cap: gs.cap, join: gs.join,
+      ...(evenOdd ? { evenOdd: true } : {}),
+      ...(doFill && gs.fillAlpha < 0.999 ? { fillAlpha: gs.fillAlpha } : {}),
+      ...(doStroke && gs.strokeAlpha < 0.999 ? { strokeAlpha: gs.strokeAlpha } : {}),
+    });
+  };
+
+  const paint = (stroke: boolean, fill: boolean, evenOdd = false) => {
+    keepVector(stroke, fill, evenOdd);
+    pendingGeom = [];
     for (const sp of pendingPath) {
       const xs = sp.pts.map((p) => p[0]), ys = sp.pts.map((p) => p[1]);
       const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
@@ -588,11 +662,29 @@ async function extractPage(page: any, index: number, OPS: any, Util: any, opts: 
       case OPS.save: stack.push({ ...gs, ctm: [...gs.ctm] as M }); break;
       case OPS.restore: gs = stack.pop() ?? gs; break;
       case OPS.transform: gs.ctm = mul(gs.ctm, args as M); break;
-      case OPS.setFillRGBColor: gs.fill = hex(args); break;
-      case OPS.setStrokeRGBColor: gs.stroke = hex(args); break;
-      case OPS.setFillGray: gs.fill = hex([args[0] * 255, args[0] * 255, args[0] * 255]); break;
-      case OPS.setStrokeGray: gs.stroke = hex([args[0] * 255, args[0] * 255, args[0] * 255]); break;
+      case OPS.setFillRGBColor: gs.fill = hex(args); gs.fillPattern = false; break;
+      case OPS.setStrokeRGBColor: gs.stroke = hex(args); gs.strokePattern = false; break;
+      case OPS.setFillGray: gs.fill = hex([args[0] * 255, args[0] * 255, args[0] * 255]); gs.fillPattern = false; break;
+      case OPS.setStrokeGray: gs.stroke = hex([args[0] * 255, args[0] * 255, args[0] * 255]); gs.strokePattern = false; break;
+      // 图案 / 渐变（pdf.js 只在这种情况下发 setFillColorN；普通颜色都已换算成 RGB）
+      case OPS.setFillColorN: gs.fillPattern = true; break;
+      case OPS.setStrokeColorN: gs.strokePattern = true; break;
+      case OPS.shadingFill: vectorsLost++; break;
       case OPS.setLineWidth: gs.lw = args[0]; break;
+      case OPS.setDash: gs.dash = Array.isArray(args?.[0]) ? (args[0] as number[]).map(Number).filter((v) => Number.isFinite(v) && v >= 0) : undefined; break;
+      case OPS.setLineCap: gs.cap = Number(args?.[0]) || 0; break;
+      case OPS.setLineJoin: gs.join = Number(args?.[0]) || 0; break;
+      case OPS.setGState: {
+        for (const [key, value] of (args?.[0] ?? []) as Array<[string, any]>) {
+          if (key === "ca" && typeof value === "number") gs.fillAlpha = value;
+          else if (key === "CA" && typeof value === "number") gs.strokeAlpha = value;
+          else if (key === "LW" && typeof value === "number") gs.lw = value;
+          else if (key === "LC" && typeof value === "number") gs.cap = value;
+          else if (key === "LJ" && typeof value === "number") gs.join = value;
+          else if (key === "D" && Array.isArray(value) && Array.isArray(value[0])) gs.dash = (value[0] as number[]).map(Number);
+        }
+        break;
+      }
       case OPS.setTextRenderingMode: gs.trm = args[0]; break;
       case OPS.setFont: curFont = String(args[0]); curScale = advScale(curFont); break;
       case OPS.showText:
@@ -622,35 +714,59 @@ async function extractPage(page: any, index: number, OPS: any, Util: any, opts: 
         const [subOps, coords] = args as [number[], number[]];
         let k = 0;
         let cur: { kind: "poly"; pts: Array<[number, number]>; ctrl: Array<[number, number]>; curved: boolean; closed: boolean } | null = null;
+        // 当前点、子路径起点（用户坐标）：v / y 形式的曲线、闭合后的当前点要用
+        let curPt: [number, number] = [0, 0], startPt: [number, number] = [0, 0];
         for (const op of subOps) {
           if (op === OPS.rectangle) {
             const [x, y, w, h] = coords.slice(k, k + 4);
             k += 4;
-            pendingPath.push({ kind: "rect", pts: [toPage(x, y), toPage(x + w, y), toPage(x + w, y + h), toPage(x, y + h)] });
+            const r: Array<[number, number]> = [toPage(x, y), toPage(x + w, y), toPage(x + w, y + h), toPage(x, y + h)];
+            pendingPath.push({ kind: "rect", pts: r });
+            pendingGeom.push(["M", ...r[0]], ["L", ...r[1]], ["L", ...r[2]], ["L", ...r[3]], ["Z"]);
+            curPt = [x, y];
           } else if (op === OPS.moveTo) {
             cur = { kind: "poly", pts: [toPage(coords[k], coords[k + 1])], ctrl: [], curved: false, closed: false };
             pendingPath.push(cur);
+            pendingGeom.push(["M", ...cur.pts[0]]);
+            curPt = startPt = [coords[k], coords[k + 1]];
             k += 2;
           } else if (op === OPS.lineTo) {
             if (!cur) { cur = { kind: "poly", pts: [], ctrl: [], curved: false, closed: false }; pendingPath.push(cur); }
-            cur.pts.push(toPage(coords[k], coords[k + 1]));
+            const q = toPage(coords[k], coords[k + 1]);
+            cur.pts.push(q);
+            pendingGeom.push([pendingGeom.length ? "L" : "M", ...q]);
+            curPt = [coords[k], coords[k + 1]];
             k += 2;
           } else if (op === OPS.curveTo) {
             if (cur) { cur.curved = true; cur.ctrl.push(toPage(coords[k], coords[k + 1]), toPage(coords[k + 2], coords[k + 3])); cur.pts.push(toPage(coords[k + 4], coords[k + 5])); }
+            pendingGeom.push(["C", ...toPage(coords[k], coords[k + 1]), ...toPage(coords[k + 2], coords[k + 3]), ...toPage(coords[k + 4], coords[k + 5])]);
+            curPt = [coords[k + 4], coords[k + 5]];
             k += 6;
           } else if (op === OPS.curveTo2 || op === OPS.curveTo3) {
             if (cur) { cur.curved = true; cur.ctrl.push(toPage(coords[k], coords[k + 1])); cur.pts.push(toPage(coords[k + 2], coords[k + 3])); }
+            // v：第一个控制点是当前点；y：第二个控制点是终点
+            const c1 = op === OPS.curveTo2 ? curPt : [coords[k], coords[k + 1]] as [number, number];
+            const c2 = op === OPS.curveTo2 ? [coords[k], coords[k + 1]] as [number, number] : [coords[k + 2], coords[k + 3]] as [number, number];
+            pendingGeom.push(["C", ...toPage(c1[0], c1[1]), ...toPage(c2[0], c2[1]), ...toPage(coords[k + 2], coords[k + 3])]);
+            curPt = [coords[k + 2], coords[k + 3]];
             k += 4;
           } else if (op === OPS.closePath) {
             if (cur) cur.closed = true;
+            pendingGeom.push(["Z"]);
+            curPt = startPt;
           }
         }
         break;
       }
-      case OPS.stroke: case OPS.closeStroke: paint(true, false); break;
-      case OPS.fill: case OPS.eoFill: paint(false, true); break;
-      case OPS.fillStroke: case OPS.eoFillStroke: case OPS.closeFillStroke: case OPS.closeEOFillStroke: paint(true, true); break;
-      case OPS.endPath: pendingPath = []; break;
+      case OPS.stroke: paint(true, false); break;
+      case OPS.closeStroke: pendingGeom.push(["Z"]); paint(true, false); break;
+      case OPS.fill: paint(false, true); break;
+      case OPS.eoFill: paint(false, true, true); break;
+      case OPS.fillStroke: paint(true, true); break;
+      case OPS.eoFillStroke: paint(true, true, true); break;
+      case OPS.closeFillStroke: pendingGeom.push(["Z"]); paint(true, true); break;
+      case OPS.closeEOFillStroke: pendingGeom.push(["Z"]); paint(true, true, true); break;
+      case OPS.endPath: pendingPath = []; pendingGeom = []; break;
       case OPS.clip: case OPS.eoClip: {
         // 裁剪区域只取水平 / 竖直的矩形（照片的取景框）；其他形状的裁剪不处理
         // 只有一个点的子路径（pdfTeX 在 closepath 之后又写了一个 moveto）不构成形状，忽略
@@ -722,6 +838,9 @@ async function extractPage(page: any, index: number, OPS: any, Util: any, opts: 
       }
     }
   }
+
+  if (vectors.length) model.vectors = vectors;
+  if (vectorsLost) model.vectorsLost = vectorsLost;
 
   // ---------- 文字 ----------
   // 不做 Unicode 规范化，保证与操作符流中的字形一一对应；连字（ﬁ ﬂ）单独展开

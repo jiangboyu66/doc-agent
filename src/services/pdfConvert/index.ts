@@ -60,6 +60,11 @@ export interface ConversionReport {
    *     （pdf2word-scan N），每块文字一个原位文本框（pdf2word-block N.K），框里是这块的原图（pdf2word-text N.K）。
    */
   scanPages?: { text: number[]; picture: number[]; unread: number[]; unknown?: number[]; blocks?: number[] };
+  /**
+   * 关系图页（1.3.0 起；没有这类页时不出现）：方框、连线、箭头按原页逐条写成 Word 图形，文字放进原位文本框，整页一个组合
+   * （pdf2word-diagram N，文本框 pdf2word-label N.K）。pages 页码从 1 起；shapes、boxes 是图形、文本框的个数
+   */
+  diagram?: { pages: number[]; shapes: number; boxes: number };
   notes: string[];
   ms: number;
 }
@@ -164,6 +169,7 @@ async function runBuiltin(buf: Buffer, title: string, pages: PageModel[], mode: 
     notes.push(`第 ${formatPageRange(lostPages)} 页有 ${lost.length} 段旋转文字（竖排或斜放）没有转成正文，例如 ${sample}，请对照原 PDF。`);
   }
   if (rotated.length > lost.length) notes.push(`${rotated.length - lost.length} 段旋转文字是图中的标注，随图保留。`);
+  if (model.stats.diagram) notes.push(`第 ${formatPageRange(model.stats.diagram.pages)} 页是关系图 / 流程图：方框、连线、箭头按原页保留为 Word 图形（${model.stats.diagram.shapes} 个），文字放在原位置的文本框里（${model.stats.diagram.boxes} 个），没有按正文重排。`);
   if (model.stats.columnPages) notes.push(`${model.stats.columnPages} 页检测到双栏排版，已用 Word 分栏还原。`);
   if (model.notes) notes.push(...model.notes);
   return { data, stats: model.stats, notes, rasterText: model.rasterText, lostText: lost.map((t) => t.text).join("") };

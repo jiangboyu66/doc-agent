@@ -1211,7 +1211,7 @@ await test("所有夹具 PDF：两种排版方式都不报错、文字完整；L
   const run = promisify(execFile);
   const soffice = process.env.SOFFICE_PATH || "soffice";
   const hasSoffice = await run(soffice, ["--version"]).then(() => true, () => false);
-  const names = ["columns", "journal", "figures", "math", "journal-front", "journal-eq", "journal-fig", "bios", "colstart", "signature", "citecolor", "texpaper", "contract-cn", "scan-letter", "furniture-cn", "bates", "agreement-front", "scan-turned"];
+  const names = ["columns", "journal", "figures", "math", "journal-front", "journal-eq", "journal-fig", "bios", "colstart", "signature", "citecolor", "texpaper", "contract-cn", "scan-letter", "furniture-cn", "bates", "agreement-front", "scan-turned", "relation-chart"];
   const dir = await fs.mkdtemp(path.join(tmp, "pages-"));
   const bad: string[] = [];
   for (const name of names) {
@@ -3051,6 +3051,73 @@ await test("协议的目录、罗马数字页码与下划线（2026-11-27 APA）
 // ---------------------------------------------------------------------------
 
 await fs.rm(tmp, { recursive: true, force: true });
+await test("关系图页（relation-chart.pdf，2026-12-01 会话 65f79577）：方框、斜线、箭头、虚线、圆圈逐条写成 Word 图形，文字放进组合里的原位文本框；职务与证据引用各成一段，折行的引用、顿号收尾的职务各是一段；文字底色写成字符底纹；方框里的字在方框内居中；普通正文页照常转换；页数不变", async () => {
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
+  const pdf = await fixture("relation-chart.pdf");
+  const pages = await extractPdf(pdf);
+  const emu = (v: string) => Number(v) / 12700;
+  const textOf = (x: string) => x.replace(/<[^>]+>/g, "");
+  for (const mode of ["flow", "exact"] as const) {
+    const { data, report } = await pdfToDocx(pdf, { mode });
+    const xml = new ZipPackage(data).readText("word/document.xml");
+    eq(report.textCoverage, 1, `${mode}：文字完整性`);
+    eq(JSON.stringify((report as any).diagram?.pages), "[1,2]", `${mode}：第 1、2 页是关系图页，第 3 页不是`);
+    eq(report.columnPages, 0, `${mode}：关系图的标签不能被当成双栏`);
+    const groups = xml.match(/<wp:anchor\b(?:(?!<\/wp:anchor>)[\s\S])*?name="pdf2word-diagram \d+"[\s\S]*?<\/wp:anchor>/g) ?? [];
+    eq(groups.length, 2, `${mode}：每页一个组合`);
+    // 原页的每一条矢量路径都在（第 1 页的五块文字底色写成了字符底纹，不再画）
+    const shapeCount = (g: string) => (g.match(/<a:custGeom>/g) ?? []).length;
+    eq(shapeCount(groups[0]!), pages[0].vectors!.length - 5, `${mode}：第 1 页的图形`);
+    eq(shapeCount(groups[1]!), pages[1].vectors!.length, `${mode}：第 2 页的图形`);
+    assert(/<a:custDash>/.test(groups[0]!), `${mode}：虚线保留为虚线`);
+    assert((groups[1]!.match(/<a:cubicBezTo>/g) ?? []).length >= 8, `${mode}：圆圈保留为曲线`);
+    const boxes = (g: string) => (g.match(/<wps:wsp>(?:(?!<\/wps:wsp>)[\s\S])*?name="pdf2word-label [\s\S]*?<\/wps:wsp>/g) ?? []).map((b) => ({
+      name: b.match(/name="(pdf2word-label [^"]+)"/)![1],
+      x: emu(b.match(/<a:off x="(\d+)"/)![1]), y: emu(b.match(/<a:off x="\d+" y="(\d+)"/)![1]),
+      w: emu(b.match(/<a:ext cx="(\d+)"/)![1]), h: emu(b.match(/<a:ext cx="\d+" cy="(\d+)"/)![1]),
+      paras: (b.match(/<w:p [\s\S]*?<\/w:p>/g) ?? []).map(textOf), xml: b,
+    }));
+    const b1 = boxes(groups[0]!), b2 = boxes(groups[1]!);
+    const paras1 = b1.flatMap((b) => b.paras), paras2 = b2.flatMap((b) => b.paras);
+    // 文本框不随文字长高、按框宽折行（放不下时由调用方缩字号）
+    assert([...b1, ...b2].every((b) => /wrap="square"/.test(b.xml) && /<a:noAutofit\/>/.test(b.xml)), `${mode}：文本框按框宽折行、不长高`);
+    // 职务、证据引用各成一段；三处"监事"各是一段
+    eq(paras1.filter((t) => t === "监事").length, 3, `${mode}：职务单独成段：${paras1.join(" | ")}`);
+    assert(paras1.includes("被告证据228，第2939页") && paras1.includes("被告证据228，第3008页"), `${mode}：证据引用单独成段`);
+    // 顿号收尾的两行职务是一段；折行的引用是一段（年份与引用颜色不同，仍在一段里）
+    assert(paras1.includes("现唯一股东、法代、经理、董事"), `${mode}：顿号收尾的两行是一段：${paras1.join(" | ")}`);
+    assert(paras1.includes("2021-2024年，被告证据228，第2941、2944、2946、2949页"), `${mode}：折行的引用是一段：${paras1.join(" | ")}`);
+    // 地址：一段、一个框，字符底纹为灰色（不是五个方框）
+    const addr = b1.filter((b) => b.paras.some((t) => t.includes("付木村")));
+    eq(addr.length, 1, `${mode}：地址一个文本框`);
+    assert(addr[0].paras.includes("湖南省隆回县滩头镇付木村2组26号"), `${mode}：地址一段：${addr[0].paras.join(" | ")}`);
+    assert(/w:highlight w:val="lightGray"|w:fill="(C0C0C0|BFBFBF)"/.test(addr[0].xml), `${mode}：地址的灰底写成字符底纹`);
+    // 方框里的字：框在方框里，居中；两种样式各成一段
+    const hui = b1.find((b) => b.paras.includes("慧他"))!;
+    assert(hui && hui.x >= 320.5 && hui.x + hui.w <= 393.5 && hui.y >= 99.5 && hui.y + hui.h <= 129.5, `${mode}：慧他的文本框在方框里：${JSON.stringify(hui && { x: hui.x, y: hui.y, w: hui.w, h: hui.h })}`);
+    assert(/<w:jc w:val="center"\/>/.test(hui.xml) && /anchor="ctr"/.test(hui.xml), `${mode}：方框里的字居中`);
+    const ke = b1.find((b) => b.paras.includes("创科宇"))!;
+    assert(ke && ke.paras.includes("（已注销）"), `${mode}：创科宇、（已注销）各成一段、在同一个方框里`);
+    // 连线旁的标签向空白处放宽（原宽 28 pt 的"监事"）
+    const role = b1.find((b) => b.paras[0] === "监事")!;
+    assert(role.w >= 60, `${mode}：连线旁的标签放宽：${role.w}`);
+    // 第 2 页：排满方框才折的一句是一段；没排满方框的两行、开头相同的两条证据引用各成一段
+    assert(paras2.includes("Ghome、GHOME SMART商标权人极皓智能科技的地址") && paras2.includes("被告证据240，第3340-3342页"), `${mode}：第 2 页排满方框的一句：${paras2.join(" | ")}`);
+    assert(paras2.includes("Gosund商标权人") && paras2.includes("港兴达智能科技地址") && paras2.includes("被告证据240，第3334页") && paras2.includes("被告证据241，第3370页"), `${mode}：第 2 页的段落：${paras2.join(" | ")}`);
+    assert(paras2.includes("201") && paras2.includes("301"), `${mode}：圆圈里的编号`);
+    // 徽标：组合外、按页面坐标放回原位
+    eq((xml.match(/<wp:anchor\b(?:(?!<\/wp:anchor>)[\s\S])*?<pic:pic>/g) ?? []).length, 2, `${mode}：两页的徽标`);
+    // 第 3 页：普通正文页，有表格、正文段落，不在文本框里
+    assert(/<w:tbl>/.test(xml) && /本院认为，原告的上述主张有事实依据/.test(xml.replace(/<w:txbxContent>[\s\S]*?<\/w:txbxContent>/g, "")), `${mode}：第 3 页按正文转换`);
+  }
+  // 没有关系图的文件：照旧（不声明组合的命名空间）
+  for (const name of ["signature", "form", "contract-cn", "figures", "label-lists"]) {
+    const { data, report } = await pdfToDocx(await fixture(`${name}.pdf`), { mode: "flow" });
+    assert(!(report as any).diagram && !/pdf2word-diagram|xmlns:wpg/.test(new ZipPackage(data).readText("word/document.xml")), `${name}：不是关系图`);
+  }
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);
 if (failed.length) {
