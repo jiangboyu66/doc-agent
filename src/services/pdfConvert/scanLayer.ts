@@ -1017,7 +1017,7 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
   // 与"比块宽出去的行不并"拆成两块分开翻译，句子从中间断开（2026-12-01 复测，股东协议首句“… is entered into on [____], /
   // 2013 among:”译成“于[____]订立：”“2013年由以下各方订立：”）。缩进 1.5 到 8 个字高；短的小标题（排不到右边）不算
   const indentedFirst = (b: Bk, p: Ln, l: Ln) => {
-    const m = margins.get(l.side);
+    const m = l.side ? margins.get(l.side) : undefined;
     if (!m || b.lines.filter((x) => !speck(x)).length !== 1) return false;
     const indent = p.x0 - l.x0;
     return indent >= 1.5 * hMed && indent <= 8 * hMed && Math.abs(l.x0 - m.left) <= hMed && p.x1 >= m.right - 2 * hMed && p.items.length >= 5;
@@ -1059,7 +1059,7 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
   //     在左边距，下一行比它缩进 1.5 到 8 个字高（排满的末行之后首行缩进的新段）。
   // 都居中的两行（标题）不算
   const paragraphEnds = (b: Bk, p: Ln, l: Ln) => {
-    const m = margins.get(l.side);
+    const m = l.side ? margins.get(l.side) : undefined;
     if (!m || speck(p) || !endsWithStop(p)) return false;
     if (Math.abs(l.x0 + l.x1 - p.x0 - p.x1) <= 2 * hMed && l.x0 > m.left + 2 * hMed) return false;
     const width = m.right - m.left;
