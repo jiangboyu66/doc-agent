@@ -110,8 +110,10 @@ class Writer {
       const marked = r.img.role === "glyph" || r.img.role === "text";
       const own = marked && r.font ? `<w:rFonts w:ascii="${f}" w:hAnsi="${f}" w:eastAsia="${f}" w:cs="${f}"/>` : "";
       const sz = marked && r.size ? `<w:sz w:val="${hp}"/><w:szCs w:val="${hp}"/>` : "";
+      // 粗体的块（1.4.0，扫描页上的标题、目录）：换成文字时也是粗体（2026-12-01 复测：封面标题、各方名称的译文成了常规体）
+      const bold = marked && r.bold ? "<w:b/><w:bCs/>" : "";
       return (
-        `<w:r><w:rPr>${own}<w:noProof/>${lower ? `<w:position w:val="${-lower}"/>` : ""}${sz}</w:rPr><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0">` +
+        `<w:r><w:rPr>${own}${bold}<w:noProof/>${lower ? `<w:position w:val="${-lower}"/>` : ""}${sz}</w:rPr><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0">` +
         `<wp:extent cx="${cx}" cy="${cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/>${xml}</wp:inline></w:drawing></w:r>`
       );
     }

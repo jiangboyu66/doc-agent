@@ -211,7 +211,7 @@ function pngChunk(type: string, data: Buffer): Buffer {
   return Buffer.concat([len, td, crc]);
 }
 
-export function encodePng(width: number, height: number, rgba: Uint8Array | Uint8ClampedArray, channels: 1 | 3 | 4): Buffer {
+export function encodePng(width: number, height: number, rgba: Uint8Array | Uint8ClampedArray, channels: 1 | 3 | 4, clearWhite = false): Buffer {
   const colorType = channels === 4 ? 6 : channels === 3 ? 2 : 0;
   const stride = width * channels;
   const raw = Buffer.alloc((stride + 1) * height);
@@ -227,6 +227,7 @@ export function encodePng(width: number, height: number, rgba: Uint8Array | Uint
   return Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     pngChunk("IHDR", ihdr),
+    ...(clearWhite && channels === 1 ? [pngChunk("tRNS", Buffer.from([0, 255]))] : []),
     pngChunk("IDAT", zlib.deflateSync(raw, { level: 6 })),
     pngChunk("IEND", Buffer.alloc(0)),
   ]);
@@ -234,10 +235,11 @@ export function encodePng(width: number, height: number, rgba: Uint8Array | Uint
 
 /**
  * 灰度位图编码成 PNG：只有纯黑、纯白两种值时（黑白扫描）用 1 位深度，体积约为 8 位的八分之一；否则 8 位灰度。
+ * clearWhite：白色透明（tRNS），图叠在别的图上时只盖住自己的墨迹
  * 没有文字层的文字页一页要放一张底图和几十块文字小图，按 8 位存，25 页的专利转出来就有二三十 MB
  */
-export function encodePngBits(width: number, height: number, gray: Uint8Array | Uint8ClampedArray): Buffer {
-  for (let k = 0; k < gray.length; k++) if (gray[k] !== 0 && gray[k] !== 255) return encodePng(width, height, gray, 1);
+export function encodePngBits(width: number, height: number, gray: Uint8Array | Uint8ClampedArray, clearWhite = false): Buffer {
+  for (let k = 0; k < gray.length; k++) if (gray[k] !== 0 && gray[k] !== 255) return encodePng(width, height, gray, 1, clearWhite);
   const stride = Math.ceil(width / 8);
   const raw = Buffer.alloc((stride + 1) * height);
   for (let y = 0; y < height; y++) {
@@ -252,6 +254,8 @@ export function encodePngBits(width: number, height: number, gray: Uint8Array | 
   return Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     pngChunk("IHDR", ihdr),
+    // 1 位灰度的透明色：白（1）
+    ...(clearWhite ? [pngChunk("tRNS", Buffer.from([0, 1]))] : []),
     pngChunk("IDAT", zlib.deflateSync(raw, { level: 6 })),
     pngChunk("IEND", Buffer.alloc(0)),
   ]);

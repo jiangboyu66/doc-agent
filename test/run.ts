@@ -2611,7 +2611,7 @@ await test("扫描页分块（scan-pages.pdf）：行间的碎墨迹不把行距
   eq(JSON.stringify(plain?.picture), "[3,4]", `不分块：${JSON.stringify(plain)}`);
 });
 
-await test("签署页的见证人（scan-witness.pdf）：手写签名里断开的大写 H、X 不排进旁边“in the presence of:”那一块（块换成译文时会一起抹掉）；签名降部碰到的印刷姓名“HUANG XIAOJING”整行留在底图上，不拆成一半在块里、一半在底图上；见证人的职务、签署栏各行仍在块里", async () => {
+await test("签署页的见证人（scan-witness.pdf）：手写签名里断开的大写 H、X 不排进旁边“in the presence of:”那一块（块换成译文时会一起抹掉）；断成六七块、没有长笔画的签名整个留在底图上；签名降部碰到的印刷姓名“HUANG XIAOJING”整行留在底图上，不拆成一半在块里、一半在底图上；见证人的职务、签署栏各行仍在块里", async () => {
   const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
   const pages = await extractPdf(await fixture("scan-witness.pdf"), { scanBlocks: true });
   const t = pages[0].scan?.textBlocks;
@@ -2633,6 +2633,114 @@ await test("签署页的见证人（scan-witness.pdf）：手写签名里断开�
     assert(!t!.blocks.some((b) => b.y0 < base + 32 && b.y1 > base + 24 && b.x1 > 160 && b.x0 < 260), `没有块盖住姓名的一部分（${base}）`);
     eq(ink(146, base + 38, 280, base + 48), 0, `职务“Solicitor, Hong Kong SAR”在块里（${base}）`);
     eq(ink(70, base - 53, 230, base - 12), 0, `签署栏各行在块里（${base}）`);
+  }
+  // 第三组：断成六七块、每块像一个大号字母的签名（2026-12-01 复测，股东协议第 24 页第 4 位见证人）：各块都留在底图上，
+  // 没有块盖住签名；“in the presence of:”、姓名、职务仍在块里
+  {
+    const base = 698, x = 171.9;
+    const sig = ink(x - 1, base - 12, x + 104, base + 23);
+    assert(sig > 3000, `断开的签名留在底图上：${sig}`);
+    for (const [a, b] of [[x - 1, x + 11], [x + 27, x + 43], [x + 49, x + 61], [x + 64, x + 79], [x + 81, x + 103]]) {
+      assert(ink(a, base - 12, b, base + 23) > 150, `签名的每一块都在（${a.toFixed(0)}–${b.toFixed(0)}）`);
+    }
+    eq(ink(70, base - 9, 163, base + 3), 0, "“in the presence of:”在块里（698）");
+    // 没有由签名笔画组成的块（从签名这一带起头的块）；上面签署栏那一块的框伸到“INVESTMENTS LIMITED”的行尾、盖到签名的上半，
+    // 但块图里没有签名的笔画（换成译文时不抹掉它们）
+    assert(!t!.blocks.some((b) => b.x1 > x + 2 && b.x0 < x + 102 && b.y0 > base - 14 && b.y0 < base + 20), `没有块盖住签名：${JSON.stringify(t!.blocks.filter((b) => b.y1 > base - 8 && b.y0 < base + 20).map((b) => [b.x0, b.y0, b.x1, b.y1].map(Math.round)))}`);
+    for (const b of t!.blocks.filter((b) => b.x1 > x + 2 && b.x0 < x + 102 && b.y1 > base - 8 && b.y0 < base + 20)) {
+      const crop = decodeGrayPng(Buffer.from(b.png));
+      const cx = (X: number) => Math.max(0, Math.min(crop.w, Math.round(((X - b.x0) / (b.x1 - b.x0)) * crop.w)));
+      const cy = (Y: number) => Math.max(0, Math.min(crop.h, Math.round(((Y - b.y0) / (b.y1 - b.y0)) * crop.h)));
+      let n = 0;
+      for (let r = cy(base - 12); r < cy(base + 23); r++) for (let c = cx(x + 2); c < cx(x + 104); c++) if (crop.data[r * crop.w + c] < 128) n++;
+      eq(n, 0, `块图里没有签名的笔画（${[b.x0, b.y0, b.x1, b.y1].map(Math.round)}）`);
+    }
+    eq(ink(146, base + 38, 280, base + 48), 0, "职务“Solicitor, Hong Kong SAR”在块里（698）");
+  }
+});
+
+await test("首行缩进的段落（scan-indent.pdf，2026-12-01 股东协议首句、专利权利要求）：缩进的首行与回到左边距的下一行是一块（只有一小截的末行也是），不拆成两块分开翻译；只占半行的小标题、居中的标题与下面的正文仍是两块；悬挂缩进的一条（一排 i 上的点不算一行）是一块；段间没有空行时，以句点收尾的末行与下一段缩进的首行分成两块（权利要求一条一块），以冒号收尾的不分", async () => {
+  const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
+  const pages = await extractPdf(await fixture("scan-indent.pdf"), { scanBlocks: true });
+  const blocks = pages[0].scan?.textBlocks?.blocks ?? [];
+  const at = (y: number, x = 300) => blocks.find((b) => b.y0 <= y && b.y1 >= y && b.x0 <= x && b.x1 >= x);
+  const show = (b: any) => JSON.stringify(b && { box: [b.x0, b.y0, b.x1, b.y1].map(Math.round), lines: b.lines });
+  const first = at(97), second = at(112, 100);
+  assert(first && first === second && first.lines === 2, `首句两行一块：${show(first)} ${show(second)}`);
+  const three = at(147);
+  assert(three && three === at(176) && three.lines === 3, `三行的段一块：${show(three)}`);
+  const caption = at(212, 130);
+  assert(caption && caption.lines === 1 && caption !== at(226), `“Definitions.”自成一块：${show(caption)}`);
+  const item = at(277, 200);
+  assert(item && item === at(305) && item.lines === 3, `悬挂缩进的一条一块：${show(item)}`);
+  const recitals = at(341);
+  assert(recitals && recitals.lines === 1 && recitals.align === "center" && recitals !== at(356), `“RECITALS”自成一块、居中：${show(recitals)}`);
+  // 第 2 页：权利要求，段与段之间没有空行（US20040163766A1 第 25 页）
+  const claims = (pages[1].scan?.textBlocks?.blocks ?? []).map((b) => [Math.round(b.y0), Math.round(b.y1), b.lines]);
+  const lines = claims.map((c) => c[2]);
+  eq(JSON.stringify(lines), JSON.stringify([3, 1, 2, 2, 2, 2]), `末项、2、3、4、5、(b) 各是一块：${JSON.stringify(claims)}`);
+  // 第 3 页：版式相同的两行，上一行以句点收尾的拆成两块，以冒号收尾的（下点是这一行最右边的墨迹）不拆（2026-12-01 发布前审查）
+  const pairs = (pages[2].scan?.textBlocks?.blocks ?? []).map((b) => [Math.round(b.y0), b.lines]);
+  eq(JSON.stringify(pairs.map((p) => p[1])), JSON.stringify([2, 2, 4, 2, 2, 4]), `句点拆、冒号不拆（12 pt、10 pt）：${JSON.stringify(pairs)}`);
+});
+
+await test("封面、目录与正文首页的版式（scan-cover.pdf）：封面的标题与各方名称居中、粗体，“among”“and”居中、常规体；目录各条的字号相同（引导点不算字高）、靠左；标题与“RECITALS”整行划线、居中，下划线跟着字从底图上抹掉；条款开头带下划线的小标题记为首行的一段；正文不是粗体", async () => {
+  const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
+  const pages = await extractPdf(await fixture("scan-cover.pdf"), { scanBlocks: true });
+  const blocks = (i: number) => pages[i].scan?.textBlocks?.blocks ?? [];
+  const at = (i: number, y: number, x = 300) => blocks(i).find((b) => b.y0 <= y && b.y1 >= y && b.x0 <= x && b.x1 >= x);
+  const show = (b: any) => JSON.stringify(b && { box: [b.x0, b.y0, b.x1, b.y1].map(Math.round), size: b.size, align: b.align, bold: b.bold, underline: b.underline });
+  // 封面
+  for (const y of [195, 309, 348, 389, 469]) {
+    const b = at(0, y);
+    assert(b?.align === "center" && b.bold, `封面第 ${y} pt 一行居中、粗体：${show(b)}`);
+  }
+  // Word 里：块图所在的 run 带 w:b（换成文字时沿用），段落居中
+  {
+    const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+    const xml = new ZipPackage((await pdfToDocx(await fixture("scan-cover.pdf"), { mode: "flow", scanBlocks: true, pages: [1] })).data).readText("word/document.xml");
+    const box = (xml.match(/<wp:anchor[\s\S]*?<\/wp:anchor>/g) ?? []).find((a) => /name="pdf2word-block 1\.1"/.test(a));
+    assert(box && /<w:jc w:val="center"\/>/.test(box) && /<w:rPr>[^]*?<w:b\/>[^]*?<\/w:rPr><w:drawing>/.test(box), `封面标题的框：居中、图的 run 粗体`);
+    assert(/&quot;bold&quot;:true/.test(box!), "descr 写明粗体");
+  }
+  // 块图的白底透明（盖到签名一角的块留着原图时，不遮住签名）
+  {
+    const png = Buffer.from(blocks(0)[0].png);
+    let at = 8, trns = "";
+    while (at < png.length) { const len = png.readUInt32BE(at), type = png.toString("ascii", at + 4, at + 8); if (type === "tRNS") trns = png.subarray(at + 8, at + 8 + len).toString("hex"); at += 12 + len; }
+    assert(trns === (png[24] === 1 ? "0001" : "00ff"), `块图带白色透明：${trns}`);
+  }
+  for (const y of [270, 428]) {
+    const b = at(0, y);
+    assert(b?.align === "center" && !b.bold, `“among”“and”居中、常规体（${y}）：${show(b)}`);
+  }
+  // 目录
+  const rows = blocks(1).filter((b) => Math.abs(b.x0 - 108) <= 3 && b.y0 >= 85 && b.y1 <= 245);
+  eq(rows.length, 8, "八条目录");
+  const sizes = rows.map((b) => b.size);
+  assert(Math.max(...sizes) - Math.min(...sizes) <= 0.01 && Math.min(...sizes) >= 10, `目录各条字号相同：${sizes.join(", ")}`);
+  assert(rows.every((b) => b.align === "left" && b.bold), `目录各条靠左、粗体：${rows.map(show).join(" ")}`);
+  assert(at(1, 52)?.align === "center", `“TABLE OF CONTENTS”居中：${show(at(1, 52))}`);
+  assert(!at(1, 270, 100)?.bold, `常规体的“SCHEDULE 1”不是粗体：${show(at(1, 270, 100))}`);
+  // 正文首页
+  const title = at(2, 77);
+  assert(title?.align === "center" && title.bold && title.underline === "all", `标题居中、粗体、整行划线：${show(title)}`);
+  const recitals = at(2, 175);
+  assert(recitals?.align === "center" && !recitals.bold && recitals.underline === "all", `“RECITALS”居中、常规体、整行划线：${show(recitals)}`);
+  const g = decodeGrayPng(Buffer.from(pages[2].scan!.textBlocks!.background));
+  const sx = g.w / pages[2].width, sy = g.h / pages[2].height;
+  let ink = 0;
+  for (const [x0, y0, x1, y1] of [[200, 80, 396, 87], [264, 176, 332, 184], [104, 278, 170, 294]]) {
+    for (let y = Math.round(y0 * sy); y < Math.round(y1 * sy); y++) for (let x = Math.round(x0 * sx); x < Math.round(x1 * sx); x++) if (g.data[y * g.w + x] < 128) ink++;
+  }
+  eq(ink, 0, "下划线不留在底图上");
+  const defs = at(2, 284, 130);
+  assert(Array.isArray(defs?.underline) && defs!.underline[0] > 0.3 && defs!.underline[1] > 0.95, `“1.1 Definitions.”划线从条号后起：${show(defs)}`);
+  const lead = at(2, 340, 200);
+  assert(Array.isArray(lead?.underline) && lead!.underline[0] < 0.15 && lead!.underline[1] > 0.35 && lead!.underline[1] < 0.6, `小标题是首行的一段：${show(lead)}`);
+  for (const y of [120, 210]) {
+    const b = at(2, y);
+    assert(b && !b.bold && !b.underline && b.align !== "center", `正文常规体、不划线、不居中（${y}）：${show(b)}`);
   }
 });
 

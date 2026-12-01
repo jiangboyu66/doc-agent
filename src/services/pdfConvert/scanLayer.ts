@@ -106,8 +106,15 @@ export interface ScanTextBlock {
   x0: number; y0: number; x1: number; y1: number;
   /** 行数、行距（相邻两行中线的距离）与估计的字号（pt） */
   lines: number; pitch: number; size: number;
-  /** 三行以上、除末行外各行右端都对齐：两端对齐 */
-  align: "left" | "both";
+  /** 三行以上、除末行外各行右端都对齐：两端对齐；各行都居于版心（或本栏）正中、两边留白的：居中 */
+  align: "left" | "both" | "center";
+  /** 笔画比本页正文粗出一截（竖笔的平均粗细，按字号折算后与按绝对粗细都粗出两成五以上）：粗体 */
+  bold?: boolean;
+  /**
+   * 块里的下划线（在底图上已与字一起抹掉）："all" 各行都划了线；[from, to] 只有首行的一段划了线（条款开头的小标题），
+   * 按首行行宽的比例给起止；"part" 别处零星的几段。调用方把译文相应的部分划上线
+   */
+  underline?: "all" | "part" | [number, number];
   /**
    * 版面位置，给调用方接续跨栏、跨页的段落用：col 是左栏、右栏或通栏（没有分栏的页、跨栏的块都是 X），band 是第几段版面
    * （横贯全页的大段空白、通栏的块把页面分成上下几段，从 0 起），furniture 是页眉页脚（页顶、页底只有单行块的那一段：
@@ -708,7 +715,39 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
   const strokes = kept.filter((it) => it.kind === "graphic" && !textLike(it) && !lined.has(it as any) && !words.has(it as any) && !bar(it) &&
     it.y1 - it.y0 >= 1.4 * hLetter && it.x1 - it.x0 >= 3 * hLetter && it.n / cell(it) <= 0.35);
   const glyphsIn = (s: Box, m: number) => glyphList.filter((g) => (g.x0 + g.x1) / 2 >= s.x0 - m && (g.x0 + g.x1) / 2 <= s.x1 + m && (g.y0 + g.y1) / 2 >= s.y0 - m && (g.y0 + g.y1) / 2 <= s.y1 + m);
-  const scribbles = strokes.filter((s) => glyphsIn(s, 0).length <= 6);
+  // 没有连笔大笔画的签名（2026-12-01 复测，股东协议第 24 页第 4 位见证人“Huang Xiaojing”）：签名断成六七个字形大小的
+  // 连通块，每块 1.6–3.4 个字高，没有一块够得上上面的“笔画”，整个签名进了“in the presence of:”那一块和一个 36.5 pt 的
+  // 单行块，换成译文时底图上的笔画全被抹掉（该区黑像素 24,998 → 0），译文里只剩“〔签名：无法辨认〕”。
+  // 认法：高于 1.6 个字高的字形，左右相距不超过两个字高（连笔签名里字母组之间常空出将近两个字高）、上下重合三成以上（同一行；
+  // 上下两行的字下沿自然不齐，不能连成一簇：股东协议第 18、22 页、专利第 16、19、21 页的正文行）的连成一簇；簇里至少 3 个，或 2 个且簇高 2.5 个字高以上；簇里这些字形的
+  // 下沿参差（最高、最低的下沿相差这些字形中位高度的一半以上）。大号的印刷字（标题、封面）下沿在一条线上，只有降部字母
+  // 低出字号的四分之一左右，不算。这样的簇按笔画处理，下面的印刷行保护、挨着的小笔画照旧适用
+  // 两块之间隔着签名里的小笔画（“ua”）时，只要小笔画一个挨一个（相距不超过 0.6 个字高）接得上，隔开四个字高以内也连成一簇
+  const bridged = (a: Box, b: Box) => {
+    const [l, r] = a.x1 <= b.x0 ? [a, b] : [b, a];
+    if (r.x0 - l.x1 > 4 * hLetter) return false;
+    const y0 = Math.max(l.y0, r.y0) - 0.5 * hLetter, y1 = Math.min(l.y1, r.y1) + 0.5 * hLetter;
+    let cursor = l.x1;
+    for (const m of glyphList.filter((m) => m.x1 > l.x1 && m.x0 < r.x0 && Math.min(m.y1, y1) - Math.max(m.y0, y0) >= 0.3 * (m.y1 - m.y0)).sort((x, y) => x.x0 - y.x0)) {
+      if (m.x0 - cursor > 0.6 * hLetter) break;
+      cursor = Math.max(cursor, m.x1);
+    }
+    return r.x0 - cursor <= 0.6 * hLetter;
+  };
+  const handClusters: Array<typeof glyphList> = [];
+  for (const g of glyphList.filter((g) => g.y1 - g.y0 >= 1.6 * hLetter && g.y1 - g.y0 <= 6 * hLetter)) {
+    const hit = handClusters.filter((c) => c.some((o) => Math.min(g.y1, o.y1) - Math.max(g.y0, o.y0) >= 0.3 * Math.min(g.y1 - g.y0, o.y1 - o.y0) &&
+      ((g.x0 <= o.x1 + 2 * hLetter && g.x1 >= o.x0 - 2 * hLetter) || bridged(g, o))));
+    for (const c of hit) handClusters.splice(handClusters.indexOf(c), 1);
+    handClusters.push([...hit.flat(), g]);
+  }
+  const handwriting: Box[] = handClusters.flatMap((c) => {
+    const b = { x0: Math.min(...c.map((g) => g.x0)), y0: Math.min(...c.map((g) => g.y0)), x1: Math.max(...c.map((g) => g.x1)), y1: Math.max(...c.map((g) => g.y1)) };
+    if (c.length < 2 || (c.length < 3 && b.y1 - b.y0 < 2.5 * hLetter)) return [];
+    const hs = c.map((g) => g.y1 - g.y0).sort((x, y) => x - y), bottoms = c.map((g) => g.y1);
+    return Math.max(...bottoms) - Math.min(...bottoms) >= 0.5 * hs[Math.floor(hs.length / 2)] ? [b] : [];
+  });
+  const scribbles: Box[] = [...strokes.filter((s) => glyphsIn(s, 0).length <= 6), ...handwriting];
   const inScribble = new Set(scribbles.flatMap((s) => glyphsIn(s, 0.5 * hLetter)));
   // 认附图（框里成行的字够不够）仍按下面补认签名笔画之前的字形算：签名旁的“INVESTMENTS I, L.P.”、
   // “in the presence of:”两行连同签名在一个图形框里，签名的 H、X 不再算字以后这一框只剩一行够长的字，整框被当成附图，
@@ -931,7 +970,10 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
   // 距离被它们切成两半，本页行距按半个行距算（2026-11-30 股东协议第 12 页：行距 13.4 pt 被算成 7.2 pt），之后整段的
   // 末行与上一行隔了 1.9 个"行距"，被拆成单独一块分开翻译，6.4 末句“向第三方发行该等未获认购股份”在拆开处丢了
   const usualH = median(lines.filter((l) => l.items.length >= 5).map((l) => l.y1 - l.y0)) || 2 * hMed;
-  const speck = (l: Ln) => l.items.length <= 3 && l.y1 - l.y0 < 0.6 * usualH;
+  // 一排 i 上的点（“limited liability, with its”里八个 i 的点连成一"行"，1 pt 高）也是碎墨迹：不止三个，可每个都只有
+  // 点那么大。当成一行时它夹在两行之间，下一行按"隔了半个行距"并不进上一行的块，悬挂缩进的一条拆成了两块（2026-12-01）
+  const speck = (l: Ln) => (l.items.length <= 3 && l.y1 - l.y0 < 0.6 * usualH) ||
+    (l.y1 - l.y0 < 0.35 * usualH && l.items.every((it) => it.y1 - it.y0 < 0.35 * hMed && it.x1 - it.x0 < 0.6 * hMed));
   // 碎墨迹先归到它挨着的行（上下 0.6 个字高、左右一个字距以内，取最近的）：i 上的点、行首的引号探出行框，单独成"行"时
   // 会按"下一行"并进上面一块（“Exchange Act” 一行的块带走了下一行 (i) 的点），也让下一块的行距按半行算、字号算成 7.5 pt
   {
@@ -963,6 +1005,70 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
   interface Bk { lines: Ln[]; x0: number; y0: number; x1: number; y1: number }
   const blocks: Bk[] = [];
   const ruleUnder = (a: Box, b: Box) => floorBetween(a, b);
+  // 每栏正文的左右边：五个字形以上的行，左边取一成分位、右边取九成分位（缩进的首行、短的末行不算数）
+  const margins = new Map<string, { left: number; right: number }>();
+  for (const side of ["L", "R", "X"] as const) {
+    const full = lines.filter((l) => l.side === side && !speck(l) && l.items.length >= 5);
+    if (full.length < 2) continue;
+    const xs = full.map((l) => l.x0).sort((a, c) => a - c), xe = full.map((l) => l.x1).sort((a, c) => a - c);
+    margins.set(side, { left: xs[Math.floor(0.1 * (xs.length - 1))], right: xe[Math.ceil(0.9 * (xe.length - 1))] });
+  }
+  // 首行缩进的一段：块里只有缩进的首行、排到了本栏的右边，下一行回到本栏的左边距（只有一小截也算）。按"左右重叠六成"
+  // 与"比块宽出去的行不并"拆成两块分开翻译，句子从中间断开（2026-12-01 复测，股东协议首句“… is entered into on [____], /
+  // 2013 among:”译成“于[____]订立：”“2013年由以下各方订立：”）。缩进 1.5 到 8 个字高；短的小标题（排不到右边）不算
+  const indentedFirst = (b: Bk, p: Ln, l: Ln) => {
+    const m = margins.get(l.side);
+    if (!m || b.lines.filter((x) => !speck(x)).length !== 1) return false;
+    const indent = p.x0 - l.x0;
+    return indent >= 1.5 * hMed && indent <= 8 * hMed && Math.abs(l.x0 - m.left) <= hMed && p.x1 >= m.right - 2 * hMed && p.items.length >= 5;
+  };
+  // 行尾是句点：最右边的字形右边、落在基线上的一个小点，它正上方（字的中腰）和正下方（逗号的尾巴）都没有墨迹。冒号、
+  // 分号上面还有一点，逗号、分号下面有尾巴：只看那一个点，冒号的下点被当成句点，“条件如下：”与下面缩进的 (a) 拆开翻译
+  // （2026-12-01 发布前审查）。点只看它自己那几列。小号字的句点不到 1.3 pt，拆连通块时当成噪点丢了，不在行里：到原图上
+  // 最右一个字的右边找
+  const endsWithStop = (l: Ln) => {
+    const last = l.items.reduce((a, it) => (it.x1 > a.x1 ? it : a), l.items[0]);
+    if (!last) return false;
+    const base = centre(l);
+    const inkAt = (c0: number, c1: number, ya: number, yb: number) => {
+      let n = 0;
+      for (let r = py(ya); r <= py(yb); r++) for (let c = c0; c <= c1; c++) if (dark(c, r)) n++;
+      return n;
+    };
+    // 在 c0..c1 列里找基线上的第一个点，再看它那几列的上下
+    const dotIn = (c0: number, c1: number) => {
+      let d0 = -1, d1 = -1;
+      for (let c = c0; c <= c1; c++) {
+        const has = inkAt(c, c, base - 0.3 * hMed, base + 0.05 * hMed) > 0;
+        if (has && d0 < 0) d0 = c;
+        if (has) d1 = c;
+        else if (d0 >= 0) break;
+      }
+      if (d0 < 0 || (d1 - d0 + 1) * (bw / w) > 0.45 * hMed) return false;
+      return inkAt(d0, d1, base - hMed, base - 0.45 * hMed) === 0 && inkAt(d0, d1, base + 0.2 * hMed, base + 0.6 * hMed) === 0;
+    };
+    if (last.y1 - last.y0 <= 0.35 * hMed && last.x1 - last.x0 <= 0.45 * hMed && Math.abs(last.y1 - base) <= 0.25 * hMed)
+      return dotIn(px(last.x0), px(last.x1) - 1);
+    return dotIn(px(last.x1 + 0.1), px(last.x1 + 0.7 * hMed));
+  };
+  // 上一段到此为止、下一行另起一段：段与段之间没有空行时，按行距并成了一块（2026-12-01 复测，US20040163766A1 第 25 页：
+  // 权利要求 6 的末项“… surrounding an aperture.”与权利要求 7 的首行挤在一个框里、7.5 pt，后半句另起一框；8 与 9 并成一块）。
+  // 上一行以句点收尾，且
+  //   - 没排到右边（末行），下一行比本栏左边距缩进 1.5 个字高以上（首行缩进、编号缩进）；或
+  //   - 在本栏左边距、不是块里的第一行（悬挂缩进的一条，首行碰巧以句点收尾，后面缩进的是它的续行），块里一半以上的行
+  //     在左边距，下一行比它缩进 1.5 到 8 个字高（排满的末行之后首行缩进的新段）。
+  // 都居中的两行（标题）不算
+  const paragraphEnds = (b: Bk, p: Ln, l: Ln) => {
+    const m = margins.get(l.side);
+    if (!m || speck(p) || !endsWithStop(p)) return false;
+    if (Math.abs(l.x0 + l.x1 - p.x0 - p.x1) <= 2 * hMed && l.x0 > m.left + 2 * hMed) return false;
+    const width = m.right - m.left;
+    if (p.x1 <= m.right - 0.15 * width && l.x0 >= m.left + 1.5 * hMed) return true;
+    const own = b.lines.filter((x) => !speck(x));
+    const atMargin = (x: Ln) => Math.abs(x.x0 - m.left) <= hMed;
+    return atMargin(p) && own[0] !== p && own.filter(atMargin).length >= 0.5 * own.length &&
+      l.x0 - p.x0 >= 1.5 * hMed && l.x0 - p.x0 <= 8 * hMed;
+  };
   for (const l of [...lines].sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0)) {
     let best: Bk | undefined, bestOv = 0;
     for (const b of blocks) {
@@ -971,11 +1077,17 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
       if (p.side !== l.side) continue;
       const d = centre(l) - centre(p);
       if (d < 0.5 * pagePitch || d > 1.3 * pagePitch) continue;
+      if (paragraphEnds(b, p, l)) continue;
       const ov = Math.min(l.x1, p.x1) - Math.max(l.x0, p.x0);
+      if (indentedFirst(b, p, l) && !ruleUnder(p, l)) {
+        if (ov + p.x1 > bestOv) { best = b; bestOv = ov + p.x1; }
+        continue;
+      }
       if (ov < 0.6 * Math.min(l.x1 - l.x0, p.x1 - p.x0)) continue;
       // 比块宽出去的行不并（另一栏、旁边的格），居中排的除外：表头格里"Center / Divergence / Angle"一行比一行宽，
       // 中线对齐（图 9，2026-11-27）
-      const centred = Math.abs(l.x0 + l.x1 - b.x0 - b.x1) <= 2 * hMed;
+      // 只限宽窄相近的行：居中的短标题（“RECITALS”）下面紧接着一行通栏的正文，中线也对得上，却是另一段
+      const centred = Math.abs(l.x0 + l.x1 - b.x0 - b.x1) <= 2 * hMed && l.x1 - l.x0 <= 3 * (b.x1 - b.x0);
       if ((!centred && (l.x0 < b.x0 - 2 * hMed || l.x1 > b.x1 + 2 * hMed)) || ruleUnder(p, l)) continue;
       if (ov > bestOv) { best = b; bestOv = ov; }
     }
@@ -1046,7 +1158,12 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
   // 多行块的字号不超过行距（字比行距大，行就叠在一起了）
   // 取上 30% 到上 5% 之间的平均值：字框落在约 0.5 pt 的网格上，单取一个分位数，字高就差出一成（字号在 8.5 与 9.5 之间跳）
   const capOf = (b: Bk) => {
-    const v = b.lines.flatMap((l) => l.items.map((it) => centre(l) - it.y0)).filter((x) => x > 0.3 * hMed).sort((x, y) => x - y);
+    // 目录的引导点不算：一行“SHARE CAPITAL ………… 4”里一百个点、七个字母，按分位数取到的全是点，字高量成 3.5 pt、
+    // 字号推成 5 pt（2026-12-01 复测，股东协议目录第 2–5、7、8、11、12 条的译文只有别的条目一半大）。只在点占了
+    // 一半以上时去掉：正文里的句号、逗号去掉了，分位数往上移，正文的字号跟着变大
+    const all = b.lines.flatMap((l) => l.items.map((it) => ({ d: centre(l) - it.y0, tiny: it.y1 - it.y0 < 0.5 * hLetter })));
+    const dotted = all.filter((x) => x.tiny).length >= 0.5 * all.length && all.some((x) => !x.tiny);
+    const v = all.filter((x) => !dotted || !x.tiny).map((x) => x.d).filter((x) => x > 0.3 * hMed).sort((x, y) => x - y);
     if (!v.length) return hMed;
     const top = v.slice(Math.floor(0.7 * v.length), Math.max(Math.floor(0.7 * v.length) + 1, Math.ceil(0.95 * v.length)));
     return top.reduce((a, x) => a + x, 0) / top.length;
@@ -1055,8 +1172,24 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
   // 正文的字高按全页算：同一种正文，各段单独量出来的字高差一两个网格（0.5 pt），字号就在 9 与 9.5 之间跳。三行以上的块
   // 取全页的中位数，字高与它相差一成以内的多行块都按它算；标题、页眉、表格里的数值仍按各自的字高
   const bodyCap = median(keep.filter((b) => b.lines.filter((l) => l.items.length >= 5).length >= 3).map(capOf));
+  // 目录各条也按同一个字高算：同一种字，各条单独量出来在 11.5、12.5、13.5 pt 之间跳，译文看着大小不一（2026-12-01 复测，
+  // 股东协议目录）。三条以上带引导点的单行块算目录行，与它们同在一行（条号）或同一栏（折行的条目名）、字高相差一成五以内的块
+  // 都按目录行的中位数算；目录以外的块不动
+  const dottedRow = (b: Bk) => {
+    if (b.lines.length !== 1) return false;
+    const items = b.lines[0].items, tiny = items.filter((it) => it.y1 - it.y0 < 0.5 * hLetter).length;
+    return tiny >= 8 && tiny >= 0.5 * items.length && tiny < items.length;
+  };
+  const tocRows = keep.filter(dottedRow);
+  const tocCap = tocRows.length >= 3 ? median(tocRows.map(capOf)) : 0;
+  const tocX0 = tocRows.length ? median(tocRows.map((b) => b.x0)) : 0;
+  const inToc = (b: Bk) =>
+    tocCap > 0 && b.lines.length <= 2 &&
+    (dottedRow(b) || Math.abs(b.x0 - tocX0) <= 2 * hLetter || tocRows.some((t) => Math.min(t.y1, b.y1) - Math.max(t.y0, b.y0) >= 0.5 * Math.min(t.y1 - t.y0, b.y1 - b.y0))) &&
+    b.y0 >= Math.min(...tocRows.map((t) => t.y0)) - 3 * hLetter && b.y1 <= Math.max(...tocRows.map((t) => t.y1)) + 3 * hLetter;
   const heightOf = (b: Bk) => {
     const own = capOf(b);
+    if (inToc(b) && Math.abs(own - tocCap) <= 0.15 * tocCap) return tocCap;
     return bodyCap && b.lines.filter((l) => l.items.length >= 5).length >= 2 && Math.abs(own - bodyCap) <= 0.1 * bodyCap ? bodyCap : own;
   };
   // 阅读顺序：通栏的块（跨栏的标题、栏间距里的页码）和横贯全页的大段空白（页眉行与正文之间，1.5 倍行距以上）把页面分成
@@ -1123,6 +1256,11 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
   {
     const graphic = new Uint8Array(components + 1), glyph = new Uint8Array(components + 1);
     for (const it of kept) (it.kind === "graphic" ? graphic : glyph)[it.id] = 1;
+    // 签名的笔画（认作手写的字形）落在块的框里、却在块里各行的左右以外的，不归块：签署栏那一块的框伸到上面一行的行尾，
+    // 盖住了签名里的一小笔（“Huang”的“ua”，夹在 H 与带降部的“ng”之间，在“in the presence of:”的行尾以外），归进去，
+    // 块换成译文时连同它一起抹掉（2026-12-01 复测，scan-witness 第三组）。在某一行左右以内的（行里的逗号）照旧归块
+    const hand = new Uint8Array(components + 1);
+    for (const it of kept) if (inScribble.has(it)) hand[it.id] = 1;
     const grow: Array<[number, number, number, number] | undefined> = ordered.map(() => undefined);
     for (let id = 1; id <= components; id++) {
       if (owner[id] || graphic[id]) continue;
@@ -1131,6 +1269,8 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
       const m = !glyph[id] && x1 - x0 < 1.3 && y1 - y0 < 1.3 ? Math.max(0.5, 0.4 * hMed) : 0.5;
       const k = ordered.findIndex((b) => x0 >= b.x0 - m && x1 <= b.x1 + m && y0 >= b.y0 - m && y1 <= b.y1 + m);
       if (k < 0) continue;
+      if (hand[id] && !ordered[k].lines.some((l) => (y0 + y1) / 2 >= l.y0 - 0.3 * hLetter && (y0 + y1) / 2 <= l.y1 + 0.3 * hLetter &&
+        x1 >= l.x0 - 0.5 * hLetter && x0 <= l.x1 + 0.5 * hLetter)) continue;
       owner[id] = k + 1;
       const g = grow[k] ?? [x0, y0, x1, y1];
       grow[k] = [Math.min(g[0], x0), Math.min(g[1], y0), Math.max(g[2], x1), Math.max(g[3], y1)];
@@ -1141,6 +1281,113 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
       b.x0 = Math.min(b.x0, g[0]); b.y0 = Math.min(b.y0, g[1]); b.x1 = Math.max(b.x1, g[2]); b.y1 = Math.max(b.y1, g[3]);
     }
   }
+  // 下划线（2026-12-01 复测，股东协议第 1 页标题、“RECITALS”、“1.1 Definitions.”）：与字分开、贴在一行字下面的细横线，
+  // 全大写、没有下降字母的一行，线落在块的范围以外，不归任何块，留在底图上：换成译文后译文比原文短的线比字长，长的字跑到线外。
+  // 带下降字母的小标题（“Board Composition.”）线和 p 连成一个连通块，跟着字归进块、抹掉了，译文却没有下划线——同一份译文里
+  // 两种结果。认法：横躺着的细长连通块（不到三成字高粗、一个半字高以上长），上沿在某一行的基线上下（基线以上一成五字高到
+  // 以下六成字高），七成以上落在这一行的左右范围里（表格线、填空的长线伸出行外，不算）。归进这一块（底图上抹掉，块图里有），
+  // 记下每行划了线的范围：各行都划了线的写 "all"；只有首行开头一段的写这一段在首行的起止；别的写 "part"
+  const underlines: Array<ScanTextBlock["underline"]> = ordered.map(() => undefined);
+  {
+    const inLine = new Uint8Array(components + 1);
+    for (const b of ordered) for (const l of b.lines) for (const it of l.items) inLine[it.id] = 1;
+    const graphicId = new Uint8Array(components + 1);
+    for (const it of kept) if (it.kind === "graphic" || inScribble.has(it)) graphicId[it.id] = 1;
+    const rowsOf = ordered.map((b) => b.lines.filter((l) => l.y1 - l.y0 >= 0.5 * hMed).sort((x, y) => centre(x) - centre(y)));
+    const spans = rowsOf.map((rows) => rows.map((l) => l.items.filter((it) => lined.has(it as any)).map((it) => [it.x0, it.x1] as [number, number])));
+    const thinMax = Math.max(2.5, 0.35 * hLetter);
+    for (let id = 1; id <= components; id++) {
+      if (inLine[id] || graphicId[id]) continue;
+      const cp = comps[id - 1];
+      const x0 = box.x0 + cp.c0 * ux, y0 = box.y0 + cp.r0 * uy, x1 = box.x0 + (cp.c1 + 1) * ux, y1 = box.y0 + (cp.r1 + 1) * uy;
+      if (y1 - y0 > Math.max(thinMax, 0.012 * (x1 - x0)) || x1 - x0 < 1.5 * hLetter || x1 - x0 < 4 * (y1 - y0)) continue;
+      let best: [number, number] | undefined, dist = Infinity;
+      for (const [k, rows] of rowsOf.entries()) {
+        if (owner[id] && owner[id] !== k + 1) continue;
+        for (const [r, l] of rows.entries()) {
+          const base = centre(l), d = y0 - base;
+          if (d < -0.15 * hLetter || d > 0.6 * hLetter) continue;
+          const lap = Math.min(x1, l.x1 + 0.5 * hLetter) - Math.max(x0, l.x0 - 0.5 * hLetter);
+          if (lap < 0.7 * (x1 - x0) || Math.abs(d) >= dist) continue;
+          best = [k, r]; dist = Math.abs(d);
+        }
+      }
+      if (!best) continue;
+      const [k, r] = best, b = ordered[k];
+      owner[id] = k + 1;
+      spans[k][r].push([x0, x1]);
+      b.x0 = Math.min(b.x0, x0); b.x1 = Math.max(b.x1, x1); b.y1 = Math.max(b.y1, y1);
+    }
+    for (const [k, rows] of rowsOf.entries()) {
+      const merged = rows.map((l, r) => {
+        const out: Array<[number, number]> = [];
+        for (const [a, c] of [...spans[k][r]].sort((x, y) => x[0] - y[0])) {
+          const last = out[out.length - 1];
+          if (last && a - last[1] <= 0.8 * hLetter) last[1] = Math.max(last[1], c); else out.push([a, c]);
+        }
+        return out.map(([a, c]) => [Math.max(a, l.x0), Math.min(c, l.x1)] as [number, number]).filter(([a, c]) => c > a);
+      });
+      const frac = rows.map((l, r) => merged[r].reduce((t, [a, c]) => t + c - a, 0) / Math.max(1e-6, l.x1 - l.x0));
+      if (!frac.some((v) => v > 0)) continue;
+      if (frac.every((v) => v >= 0.8)) underlines[k] = "all";
+      // 首行开头的一段（条款号后的小标题）：首行另有划线的词（“Share Capital. Schedule 1 sets forth…”里的 Schedule 1）只记开头这段
+      else if (merged[0].length >= 1 && frac.slice(1).every((v) => v <= 0.05) &&
+        ((merged[0].length === 1 && frac[0] >= 0.1) || ((merged[0][0][0] - rows[0].x0) / Math.max(1e-6, rows[0].x1 - rows[0].x0) <= 0.15 &&
+          (merged[0][0][1] - merged[0][0][0]) / Math.max(1e-6, rows[0].x1 - rows[0].x0) >= 0.1))) {
+        const l = rows[0], wd = l.x1 - l.x0, [a, c] = merged[0][0];
+        underlines[k] = [Math.round(((a - l.x0) / wd) * 1000) / 1000, Math.round(((c - l.x0) / wd) * 1000) / 1000];
+      } else underlines[k] = "part";
+    }
+  }
+  // 居中（2026-12-01 复测，股东协议封面“SHAREHOLDERS' AGREEMENT”：译文“股东协议”靠在原标题的左端，偏到页面左边）：
+  // 不超过三行、各行的中点都在版心（本栏）正中、两边都比版心的边缩进两个字高以上的块。版心：本栏多行正文的左右边；
+  // 没有多行正文的页（封面）以页上最左的块（页脚的文件号也在左边距上）为左边，按中线对称出右边，中线取宽块（页宽六成以上）
+  // 的中点，没有宽块的取页面的中线（扫描件整体偏了几个 pt，正文的中线才是准的）
+  const centred = (() => {
+    const out = new Set<Bk>();
+    const cols = new Map<string, Bk[]>(), groupOf = new Set<Bk>();
+    for (const b of ordered) { const c = place.get(b)!.col; cols.set(c, [...(cols.get(c) ?? []), b]); }
+    for (const members of cols.values()) {
+      const multi = members.filter((b) => realLines(b) >= 2 && !furnitureBands.has(place.get(b)!.band));
+      let left: number, right: number, mid: number;
+      if (multi.length) {
+        left = Math.min(...multi.map((b) => b.x0)); right = Math.max(...multi.map((b) => b.x1)); mid = (left + right) / 2;
+      } else {
+        // 中线：三块以上、宽窄不一（左端相差四个字高以上）而中点相同的块（封面的标题、各方名称）共同的中点；目录各条左右端
+        // 都一样，中点相同不说明居中。没有这样的一组时取左边距（含页脚）到最右的块的中间
+        const loose = members.filter((b) => !furnitureBands.has(place.get(b)!.band));
+        let group: Bk[] = [];
+        for (const b of loose) {
+          const c = (b.x0 + b.x1) / 2, near = loose.filter((o) => Math.abs((o.x0 + o.x1) / 2 - c) <= Math.max(4, 0.6 * hLetter));
+          const xs = near.map((o) => o.x0);
+          if (near.length >= 3 && Math.max(...xs) - Math.min(...xs) >= 4 * hLetter && near.length > group.length) group = near;
+        }
+        left = Math.min(...members.map((b) => b.x0));
+        const far = Math.max(...(loose.length ? loose : members).map((b) => b.x1));
+        mid = group.length ? median(group.map((b) => (b.x0 + b.x1) / 2)) : (left + far) / 2;
+        right = Math.max(far, 2 * mid - left);
+        // 这一组里最宽的一行（封面最长的当事人名称）两边可能没留出两个字高，也是居中
+        for (const b of group) groupOf.add(b);
+      }
+      const tol = Math.max(4, 0.6 * hLetter);
+      const off = (o: Bk) => Math.abs((o.x0 + o.x1) / 2 - mid) > tol;
+      for (const b of members) {
+        const rows = b.lines.filter((l) => l.y1 - l.y0 >= 0.5 * hMed);
+        if (!rows.length || rows.length > 3 || !rows.every((l) => Math.abs((l.x0 + l.x1) / 2 - mid) <= tol)) continue;
+        // 行里有大段空白的（表头一行的几格）不是居中的一行字
+        if (rows.some((l) => { const xs = [...l.items].sort((a, c) => a.x0 - c.x0); return xs.some((it, i) => i > 0 && it.x0 - Math.max(...xs.slice(0, i).map((q) => q.x1)) > 3 * hLetter); })) continue;
+        // 左端与另外两块以上不居中的块对齐的，是靠左的一栏（目录第 6 条“PRE-EMPTIVE RIGHT … ENTITIES”恰好在正中）
+        if (members.filter((o) => o !== b && Math.abs(o.x0 - b.x0) <= 0.5 * hLetter && off(o)).length >= 2) continue;
+        // 两三行、长短不一、各行中点相同的（专利的“CHARGED PARTICLE SOURCE AND OPERATION / THEREOF”）：首行占满版心也是居中
+        const widths = rows.map((l) => l.x1 - l.x0);
+        const stacked = rows.length >= 2 && Math.max(...widths) - Math.min(...widths) >= 4 * hLetter;
+        if (!stacked && !groupOf.has(b) && (b.x0 - left < 2 * hLetter || right - b.x1 < 2 * hLetter)) continue;
+        out.add(b);
+      }
+    }
+    return out;
+  })();
+  const stems: number[] = [], glyphCount: number[] = [];
   for (const [k, b] of ordered.entries()) {
     const pitch = pitchOf(b);
     const size = Math.max(5, Math.min(40, half(Math.min(heightOf(b) / 0.7, pitch > 0 ? pitch : Infinity))));
@@ -1148,7 +1395,7 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
     const body = b.lines.filter((l) => l.items.length >= 5).sort((x, y) => centre(x) - centre(y));
     const edge = body.length ? [...body.map((l) => l.x1)].sort((x, y) => x - y)[Math.floor(0.75 * (body.length - 1))] : b.x1;
     const ends = body.slice(0, -1).filter((l) => l.x1 >= edge - Math.max(1.5, 0.3 * hMed)).length;
-    const align: ScanTextBlock["align"] = body.length >= 3 && ends >= 0.7 * (body.length - 1) ? "both" : "left";
+    const align: ScanTextBlock["align"] = centred.has(b) ? "center" : body.length >= 3 && ends >= 0.7 * (body.length - 1) ? "both" : "left";
     // 四周留一点空：框正好贴着字时，换成文字后最后一个字母可能折到下一行
     const x0 = Math.max(box.x0, b.x0 - 1), y0 = Math.max(box.y0, b.y0 - 1), x1 = Math.min(box.x1, b.x1 + 1.5), y1 = Math.min(box.y1, b.y1 + 1);
     const c0 = Math.max(0, Math.floor(((x0 - box.x0) / bw) * w)), c1 = Math.min(w, Math.ceil(((x1 - box.x0) / bw) * w));
@@ -1160,9 +1407,46 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
     }
     // 行数不算单独成行的 i 上的点、上标（比半个字高还矮的行段）
     const { col, band } = place.get(b)!;
+    // 块图的白底透明（1.4.0）：块的框盖到签名的一角（签署栏那一块伸到上一行的行尾），留着原图的块（没读出字、只有签名标记）
+    // 的白底把框里签名的笔画盖住（2026-12-01 复测，第 24 页第 2 位见证人签名的上沿）
+    // 竖笔的粗细：块图里横向的墨迹段的平均长度（pt）。横笔、下划线、粘连的字是长段，只算三成字号以内的
+    {
+      const perPt = w / bw, cap = 0.3 * size * perPt;
+      let runs = 0, runPx = 0;
+      for (let y = 0; y < ph; y++) {
+        let cur = 0;
+        for (let x = 0; x <= pw; x++) {
+          if (x < pw && crop[y * pw + x] < 255) cur++;
+          else if (cur) { if (cur <= cap) { runs++; runPx += cur; } cur = 0; }
+        }
+      }
+      stems.push(runs >= 20 ? runPx / runs / perPt : 0);
+      glyphCount.push(b.lines.reduce((t, l) => t + l.items.length, 0));
+    }
     out.push({ x0, y0, x1, y1, lines: realLines(b), pitch: pitch > 0 ? pitch : 1.2 * size, size, align, col, band,
-      ...(furnitureBands.has(band) ? { furniture: true } : {}), png: encodePngBits(pw, ph, crop), pxW: pw, pxH: ph });
+      ...(underlines[k] ? { underline: underlines[k] } : {}),
+      ...(furnitureBands.has(band) ? { furniture: true } : {}), png: encodePngBits(pw, ph, crop, true), pxW: pw, pxH: ph });
   }
+  // 粗体（2026-12-01 复测，股东协议封面的标题和各方名称、“4. BOARD OF DIRECTORS”：译文都成了常规体）：竖笔比本页正文粗出
+  // 两成五以上——按字号折算的粗细与绝对粗细都要粗：只看折算的，全是 x 高度字母的“among”字号量小了、折算后显粗；只看绝对的，
+  // 字号大的常规体标题显粗。正文：本页两行以上的块的中位数；没有的页（封面）取最细的块（页上全是粗体时一个也不标，不会标错）
+  {
+    const ok = out.map((b, k) => stems[k] > 0 && !b.furniture && glyphCount[k] >= 3);
+    const body = out.map((_, k) => k).filter((k) => ok[k] && out[k].lines >= 2);
+    const pool = body.length ? body : out.map((_, k) => k).filter((k) => ok[k]);
+    if (pool.length) {
+      const at = (k: number) => (body.length ? median(pool.map((j) => stems[j])) : stems[k]);
+      const ref = body.length ? -1 : pool.reduce((a, k) => (stems[k] < stems[a] ? k : a), pool[0]);
+      const absRef = at(ref), relRef = body.length ? median(pool.map((j) => stems[j] / out[j].size)) : stems[ref] / out[ref].size;
+      const sizeMed = median(out.filter((b) => !b.furniture).map((b) => b.size));
+      for (const [k, b] of out.entries()) {
+        if (!stems[k] || b.lines > 3 || glyphCount[k] < 2) continue;
+        // 比本页一般的字大三成以上的（大标题）还要按字号折算后粗：常规体的大字笔画本来就粗
+        if (stems[k] >= 1.25 * absRef && (b.size <= 1.3 * sizeMed || stems[k] / b.size >= 1.25 * relRef)) b.bold = true;
+      }
+    }
+  }
+  if (process.env.BLOCK_DEBUG) for (const [k, b] of out.entries()) console.error(JSON.stringify({ k, b: [b.x0, b.y0, b.x1, b.y1].map(Math.round), size: b.size, align: b.align, bold: b.bold, underline: b.underline, stem: Math.round(stems[k] * 1000) / 1000 }));
   // 底图：只抹掉分了块的字形自己的像素
   const cleared = Uint8Array.from(data);
   for (let y = 0; y < h; y++) {

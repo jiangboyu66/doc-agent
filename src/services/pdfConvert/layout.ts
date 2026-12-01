@@ -4307,13 +4307,15 @@ function collectParas(blocks: Block[]): Para[] {
  */
 function scanBlockBox(b: ScanTextBlock, page: number, no: number): NonNullable<Para["textBoxes"]>[number] {
   const img: ImageBox = { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, png: b.png, pxW: b.pxW, pxH: b.pxH, role: "text", pageNo: page, blockNo: no };
-  const run: Run = { text: "\uFFFC", font: "Times New Roman", size: b.size, bold: false, italic: false, color: "000000", img };
+  // 粗体记在图的 run 上（换成文字时沿用）；下划线只记在 descr 里：图的 run 带下划线，Word 会在图下面画一道线
+  const run: Run = { text: "\uFFFC", font: "Times New Roman", size: b.size, bold: !!b.bold, italic: false, color: "000000", img };
   // 单行块：行距不超过块本身的高度。行比图高时图落在基线上、整块往下沉（页眉、表格里的数值下沉 2.5–6 pt）；
   // 多行块的图比行距高得多，行高就是图高，不受影响
   const lineHeight = b.lines > 1 ? b.pitch : Math.min(b.pitch, b.y1 - b.y0);
   const para: Para = { kind: "p", runs: [run], align: b.align, indLeft: 0, indRight: 0, firstLine: 0, spaceBefore: 0, lineHeight, tabs: [], size: b.size };
   // 调用方回填译文、接续跨栏的段落时要用的版面信息（见 cli/pdf2word.ts 的契约）
-  const descr = JSON.stringify({ col: b.col, band: b.band, ...(b.furniture ? { furniture: true } : {}), lines: b.lines, size: b.size, pitch: Math.round(b.pitch * 100) / 100, align: b.align });
+  const descr = JSON.stringify({ col: b.col, band: b.band, ...(b.furniture ? { furniture: true } : {}), lines: b.lines, size: b.size, pitch: Math.round(b.pitch * 100) / 100, align: b.align,
+    ...(b.bold ? { bold: true } : {}), ...(b.underline ? { underline: b.underline } : {}) });
   return { x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0, para, wrap: true, name: `pdf2word-block ${page}.${no}`, descr };
 }
 

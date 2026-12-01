@@ -12,7 +12,9 @@
   再一段连笔；第一组的末一段连笔有一条降部，一直拉到下面印的姓名最后两个字母上（连在一起）；第二组的降部从姓名旁边经过，
   姓名整行在签名的外接框里。
 - 签名下：粗体“HUANG XIAOJING”，再下一行“Solicitor, Hong Kong SAR”。
-标准答案（--scan-blocks）：手写的 H、X 和各段连笔都留在底图上，没有块盖住；“in the presence of:”与“SIGNED by …”那几行在块里；
+- 第三组（640 pt 起，2026-12-01 复测补）：见证人签名断成六七块、每块像一个大号字母（H、“ua”、带降部的“ng”、X、“ia”、“jing”），
+  没有一条长的连笔笔画；下沿参差。成品里这类签名整个被当成字排进了块，底图上的笔画全被抹掉。
+标准答案（--scan-blocks）：第三组的签名各块都留在底图上，没有块盖住；手写的 H、X 和各段连笔都留在底图上，没有块盖住；“in the presence of:”与“SIGNED by …”那几行在块里；
   每组的“HUANG XIAOJING”整行留在底图上（不拆成一半在块里、一半在底图上）；“Solicitor, Hong Kong SAR”在块里。"""
 import math
 import random
@@ -55,13 +57,28 @@ def cursive(dr: ImageDraw.ImageDraw, x: float, base: float, w: float, h: float, 
     stroke(dr, pts)
 
 
+def broken(dr: ImageDraw.ImageDraw, x: float, base: float) -> None:
+    """股东协议第 24 页第 4 位见证人的签名：断成六七块，每块 1.6–3.4 个字高、不到 25 pt 宽，没有一块是长的连笔笔画；
+    下沿参差（各块伸到基线下面 2–22 pt 不等）。"""
+    stroke(dr, [(x + 1, base - 11), (x + 0.5, base + 6.5)])  # H
+    stroke(dr, [(x + 9, base - 11), (x + 9.5, base + 6.5)])
+    stroke(dr, [(x + 1, base - 2), (x + 9.5, base - 3)])
+    stroke(dr, [(x + 13, base - 4), (x + 16, base + 2), (x + 19, base - 4), (x + 22, base + 2), (x + 25, base - 3)])  # "ua", small
+    stroke(dr, [(x + 28, base - 4), (x + 33, base + 2), (x + 38, base - 5), (x + 41, base + 4), (x + 37, base + 20), (x + 32, base + 22), (x + 35, base + 12)])  # "ng" with its g
+    stroke(dr, [(x + 50, base - 11), (x + 60, base + 9)])  # X
+    stroke(dr, [(x + 60, base - 11), (x + 50, base + 9)])
+    stroke(dr, [(x + 65, base - 2), (x + 66, base + 14), (x + 72, base + 4), (x + 75, base + 16), (x + 78, base + 2)])  # "ia"
+    stroke(dr, [(x + 82, base - 3), (x + 88, base + 5), (x + 93, base - 4), (x + 97, base + 6), (x + 94, base + 19), (x + 88, base + 21), (x + 101, base + 8)])  # "jing"
+
+
 im = Image.new("L", (round(W * S), round(H * S)), 255)
 dr = ImageDraw.Draw(im)
 put(dr, 108, 80, "IN WITNESS WHEREOF, the Parties have executed this Agreement as of the date first")
 put(dr, 72, 94, "written above.")
 for k, (who, party, seed, touch) in enumerate([("WCIM LIMITED", ["WELKIN EDUCATION", "INVESTMENTS I, L.P."], 3, True),
-                                              ("JOHNNY KONG", ["THINK BEST", "INVESTMENTS LIMITED"], 7, False)]):
-    top = 150 + k * 300
+                                              ("JOHNNY KONG", ["THINK BEST", "INVESTMENTS LIMITED"], 7, False),
+                                              ("MARY LEE", ["NORTH HARBOUR", "INVESTMENTS LIMITED"], 11, None)]):
+    top = 150 + k * 300 if k < 2 else 640
     rows = [f"SIGNED by {who}", "for and on behalf of", *party, "in the presence of:"]
     for j, row in enumerate(rows):
         if j < len(rows) - 1:  # the last, "in the presence of:", with the witness's signature below
@@ -71,6 +88,11 @@ for k, (who, party, seed, touch) in enumerate([("WCIM LIMITED", ["WELKIN EDUCATI
     stroke(dr, [(340, top + 30), (352, top - 8), (365, top + 26)])
     base = top + (len(rows) - 1) * 14.5  # the witness signs on the line of "in the presence of:"
     x = put(dr, 72, base, "in the presence of:", 12) + 6.5
+    if touch is None:  # a signature in separate pieces, each the size of a big letter, none a long stroke
+        broken(dr, x, base)
+        put(dr, 156, base + 32, "HUANG XIAOJING", 12, bold=True)
+        put(dr, 148, base + 46, "Solicitor, Hong Kong SAR", 12)
+        continue
     stroke(dr, [(x + 1, base - 11.5), (x + 0.5, base + 7.5)])  # H, 19 pt tall: two stems and a bar, one piece
     stroke(dr, [(x + 9, base - 11.5), (x + 9.5, base + 7.5)])
     stroke(dr, [(x + 1, base - 2), (x + 9.5, base - 3)])

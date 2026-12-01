@@ -34,12 +34,16 @@
  *       pdf2word-scan <n>    （1.2.0）第 n 页（blocks）抹掉了字的底图：附图、条码、表格线、附图框里的标注留着
  *       pdf2word-text <n>.<k>（1.2.0）第 n 页第 k 块文字的原图，在名为 pdf2word-block <n>.<k> 的原位文本框里
  *     调用方可以把 glyph、page、text 识别成文字后替换掉；其余图片照旧叫"图片 <id>"。
- *   - pdf2word-block <n>.<k> 的 wp:docPr descr（1.2.0）是一行 JSON：{"col","band","furniture"?,"lines","size","pitch","align"}。
+ *   - pdf2word-block <n>.<k> 的 wp:docPr descr（1.2.0）是一行 JSON：{"col","band","furniture"?,"lines","size","pitch","align",
+ *     "bold"?,"underline"?}。
  *       k 是阅读顺序（页眉一行，然后每段版面里先左栏从上到下、再右栏；同一行的格从左到右）。
  *       col      "L" 左栏 / "R" 右栏 / "X" 通栏（不分栏的页、跨栏的块、栏间距里的页码）
  *       band     第几段版面（横贯全页的大段空白、通栏的块把页面分成上下几段，从 0 起）
  *       furniture 页眉页脚（页顶、页底只有单行块的那一段：公开号、日期、页码），不属于正文的段落流；不是时省略
- *       lines、size、pitch、align  行数、估计的字号与行距（pt）、"both" 两端对齐 / "left"
+ *       lines、size、pitch、align  行数、估计的字号与行距（pt）、"both" 两端对齐 / "left" / "center" 居中（1.4.0）
+ *       bold     （1.4.0）笔画比本页正文粗出一截：粗体（图的 run 也带 w:b，换成文字时沿用）；不是时省略
+ *       underline（1.4.0）块里的下划线，已与字一起从底图上抹掉："all" 各行都划了线；[from, to] 只有首行的一段划了线
+ *                （条款开头的小标题），按首行行宽的比例给起止；"part" 别处零星的几段。调用方给译文相应的部分划线；没有时省略
  *     调用方据此把一栏末尾没说完的段落接到下一栏、下一页的开头，并按原来的字号、行距回填译文。
  *   - report.diagram（1.3.0 起；没有这类页时不出现）：{"pages":[…],"shapes","boxes"}。关系图 / 流程图页（方框里装着字、
  *     方框之间有连线、页上没有成段正文的页，律师做的股权关系图、人员关系图、地址对照图）不按正文重排：原页的每一次填充 / 描边
