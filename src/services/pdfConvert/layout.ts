@@ -885,6 +885,8 @@ function detectSideBySide(page: PageModel, used: Set<Seg>, taken: Set<Span>): Ta
  * 全文共识的栏间距随之消失，后一页就不再被切开，同一份释义一页是表格、一页是段落。
  */
 type DefinitionCols = { A: number; B: number };
+/** 定义术语索引的出处一栏："Section 9.5(A)""Paragraph 15.2 of Schedule III""Preamble""Recitals""Clause 4""第 5.1 条""Section No."（表头） */
+const REFERENCE = /^(?:(?:Section|Clause|Article|Paragraph|Schedule|Annex|Exhibit|Appendix|Part|Sub-?section|Rule)s?\b|Preamble\b|Recitals?\b|§|\d+(?:\.\d+)*(?:\([A-Za-z0-9]+\))*$|第\s*[\d一二三四五六七八九十百]+)/i;
 function detectDefinitionList(page: PageModel, taken: Set<Span>, docGutterX?: number, listCols: DefinitionCols[] = [], found?: DefinitionCols[]): TableDraft[] {
   const free = page.spans.filter((sp) => !taken.has(sp) && sp.text.trim() && !sp.img);
   if (free.length < 12) return [];
@@ -923,153 +925,176 @@ function detectDefinitionList(page: PageModel, taken: Set<Span>, docGutterX?: nu
   const index = !ranked.length || ranked[0][1] < 6;
   if (index) ranked = rankStarts(0.6, 0.92);
   if (!ranked.length || ranked[0][1] < 6) return [];
-  const B = ranked[0][0];
-  const atB = (x: number) => Math.abs(x - B) <= 2;
-  // 右栏起点定下来之后重新切块（2026-11-30 认购协议释义表，两条释义被拆出表格、一句话断成两段翻译）：
-  //   - 词条长、与释义只隔不到 1.5 个字宽（“Golden Apple Project” 止于 224 pt，释义 240 pt 起排）时两块连成了一块：
-  //     在右栏起点处切开；
-  //   - 两端对齐的释义行字距被拉大（“inventions,    discoveries,    improvements,”）时一行释义断成几块：
-  //     右栏起点之后的各块并成一块。
-  const regroup = (ps: Piece[]): Piece[] => {
-    const cut: Piece[] = [];
-    for (const p of ps) {
-      const k = p.colon ? -1 : p.spans.findIndex((sp, n) => n > 0 && atB(sp.x0) && sp.x0 - p.spans[n - 1].x1 >= 0.5 * sp.size);
-      if (k < 0) { cut.push(p); continue; }
-      for (const part of [p.spans.slice(0, k), p.spans.slice(k)]) {
-        cut.push({ spans: part, x0: part[0].x0, x1: Math.max(...part.map((sp) => sp.x1)), top: Math.min(...part.map((sp) => sp.top)), bottom: Math.max(...part.map((sp) => sp.bottom)) });
-      }
-    }
-    const out: Piece[] = [];
-    for (const p of cut) {
-      const last = out[out.length - 1];
-      if (last && atB(last.x0) && !p.colon && p.x0 > last.x1 && p.x0 - last.x1 <= Math.max(4 * p.spans[0].size, 0.12 * W)) {
-        last.spans.push(...p.spans); last.x1 = Math.max(last.x1, p.x1); last.top = Math.min(last.top, p.top); last.bottom = Math.max(last.bottom, p.bottom);
-      } else out.push(p);
-    }
-    return out;
-  };
-  const rowsOf = split.map(({ l, ps }) => ({ l, ps: regroup(ps) }));
-  // 词条前另有一列编号（附表 I-C 公司详情：“1.  Name  :  NIT Education Group Limited”，2026-11-30 认购协议）：编号不算词条，
-  // 另成一列；不认的话这样的行有三块，整张清单写不成表，标签一栏、值一栏分成两栏排，值都堆在最后一项下面
-  const numText = (p: Piece) => p.spans.map((sp) => sp.text).join("").trim();
-  const isNum = (p: Piece) => /^\(?(?:\d{1,3}|[a-z]{1,2}|[ivxlc]{1,5})[.)]$/i.test(numText(p));
-  // 左栏起点：右栏起点左侧最常见的块起点（编号块不算）
-  const lstarts = new Map<number, number>();
-  for (const { ps } of rowsOf) for (const p of ps) if (p.x1 < B - 6 && !isNum(p)) lstarts.set(Math.round(p.x0), (lstarts.get(Math.round(p.x0)) ?? 0) + 1);
-  const lranked = [...lstarts.entries()].sort((a, b) => b[1] - a[1]);
-  if (!lranked.length) return [];
-  const A = lranked[0][0];
-  const atA = (x: number) => Math.abs(x - A) <= 3;
-  // 编号与词条只隔一个多字宽、连成了一块（“10.Registered Agent”）：在词条起点处切开
-  for (const r of rowsOf) {
-    r.ps = r.ps.flatMap((p) => {
-      const k = p.spans.findIndex((sp, n) => n > 0 && atA(sp.x0) && sp.x0 - p.spans[n - 1].x1 >= 0.3 * sp.size);
-      if (k < 0 || !/^\(?(?:\d{1,3}|[a-z]{1,2}|[ivxlc]{1,5})[.)]$/i.test(p.spans.slice(0, k).map((sp) => sp.text).join("").trim())) return [p];
-      return [p.spans.slice(0, k), p.spans.slice(k)].map((part) => ({ spans: part, x0: part[0].x0, x1: Math.max(...part.map((sp) => sp.x1)),
-        top: Math.min(...part.map((sp) => sp.top)), bottom: Math.max(...part.map((sp) => sp.bottom)) }));
-    });
-  }
-  // 冒号与值在文字层里是一段（“:P.O. Box, Walker House …”）时，右栏起点是冒号，值的续行从冒号后的值起排（再往右一二十 pt）：
-  // 续行的起点也算右栏
-  const colonLed = rowsOf.flatMap(({ ps }) => ps.filter((p) => atB(p.x0) && /^[:：]/.test(p.spans[0].text.trim())));
-  let B2: number | undefined;
-  if (colonLed.length >= 4) {
-    const next = new Map<number, number>();
-    for (const { ps } of rowsOf) if (ps.length === 1 && ps[0].x0 > B + 2 && ps[0].x0 < B + 40) next.set(Math.round(ps[0].x0), (next.get(Math.round(ps[0].x0)) ?? 0) + 1);
-    const top = [...next.entries()].sort((a, b) => b[1] - a[1])[0];
-    if (top && top[1] >= 2) B2 = top[0];
-  }
-  const atRight = (x: number) => atB(x) || (B2 !== undefined && Math.abs(x - B2) <= 2);
-  // 每行：左块（起于 A、止于右栏之前）、右块（起于 B），二者至少有一个，别无他块
-  type Row = { l: Line; L?: Piece; R?: Piece; N?: Piece };
-  const rowOf = ({ l, ps }: { l: Line; ps: Piece[] }): Row | null => {
-    if (!ps.length || ps.length > 3) return null;
-    const L = ps.find((p) => atA(p.x0) && p.x1 < B - 6), R = ps.find((p) => atRight(p.x0));
-    const N = ps.find((p) => p !== L && isNum(p) && p.x1 < A - 4);
-    if ((L ? 1 : 0) + (R ? 1 : 0) + (N ? 1 : 0) !== ps.length || (N && !L)) return null;
-    return { l, L, R, ...(N ? { N } : {}) };
-  };
+  // 一页上可能有两份清单，各有各的栏（2026-12-02 认购协议第 12 页：上半页是释义，词条 105 pt、释义 240 pt 起排；
+  // 下半页是定义术语索引，术语 110 pt、条款号 329 pt 起排，后者的块起点多出三个）。只按最常见的右栏起点找，
+  // 释义那一份就从没被看过：整页按双栏切开，左栏排六个词条、右栏排七段释义（第一段是上一页“Taxes”的续行），
+  // 译文一换行两栏就各自移动，“Warranties”右边排着别的释义。所以右栏起点依次试最常见的几个（各至少 6 处、彼此相距
+  // 2 pt 以上），已写成表格的行不再参与
+  const tried: number[] = [];
   const out: TableDraft[] = [];
-  let i = 0;
-  while (i < rowsOf.length) {
-    const run: Row[] = [];
-    let j = i;
-    for (; j < rowsOf.length; j++) {
-      const r = rowOf(rowsOf[j]);
-      if (!r) break;
-      // 行距过大（另起一块内容）也结束
-      if (run.length && r.l.top - run[run.length - 1].l.bottom > 3 * r.l.size) break;
-      run.push(r);
-    }
-    i = Math.max(j, i + 1);
-    if (run.length < 8) continue;
-    const left = run.filter((r) => r.L).map((r) => r.L!), right = run.filter((r) => r.R).map((r) => r.R!);
-    if (left.length < 4 || right.length < 4) continue;
-    // 冒号列：有词条的行，右块都以同一位置的冒号开头
-    const withL = run.filter((r) => r.L && r.R);
-    const colons = withL.map((r) => r.R!.colon).filter((c): c is Span => !!c);
-    const colonCol = colons.length >= 4 && colons.length >= 0.8 * withL.length && Math.max(...colons.map((c) => c.x0)) - Math.min(...colons.map((c) => c.x0)) <= 2;
-    const leftW = Math.max(...left.map((p) => p.x1)) - A, rightW = Math.max(...right.map((p) => p.x1)) - B;
-    const text = (p: Piece) => p.spans.map((sp) => sp.text).join("").trim();
-    // 索引：右栏每一块都是与左栏某一行同高的短出处（不折行），这时右栏比左栏窄
-    const isIndex = index && right.every((q) => text(q).length <= 40 && left.some((p) => Math.abs(p.top - q.top) <= 1.5));
-    if (index && !isIndex) continue;
-    if (!isIndex && leftW >= (colonCol ? 1 : 0.75) * rightW) continue;
-    // 词条：左栏的段首。词条的续行正好在上一行下方一个行距处；新的词条更低（释义多行，或条目之间有段距），
-    // 或者是紧接上一个词条的右引号另起的引号（条目之间没有段距时）。行距取这一段里相邻两行的最小间距。
-    // 右栏不按行距分段：多行释义之后往往没有额外的段距（LTB-07）
-    const steps = run.slice(1).map((r, k) => r.l.top - run[k].l.top).filter((d, k) => d > 0.5 * run[k + 1].l.size);
-    const lineH = steps.length ? Math.min(...steps) : 0;
-    const quoted = (p: Piece, prev: Piece) => /^[“"「『]/.test(text(p)) && /[”"」』]$/.test(text(prev));
-    // 有冒号列时，带冒号的行就是一个条目的第一行（项目名称折行时续行没有冒号，行距也一样）
-    // 索引：右栏有出处的每一行就是一条（一行一条，行距都相同）
-    // 有编号列时，带编号的行就是一个条目的第一行（单倍行距的清单，条目之间没有段距）
-    const numbered1 = run.filter((r) => r.N && r.L);
-    const ls = isIndex
-      ? left.filter((p) => right.some((q) => Math.abs(q.top - p.top) <= 1.5))
-      : numbered1.length >= 4
-      ? numbered1.map((r) => r.L!)
-      : colonCol
-      ? withL.filter((r) => r.R!.colon).map((r) => r.L!)
-      : left.filter((p, k) => k === 0 || p.top - left[k - 1].top > 1.12 * lineH + 0.5 || quoted(p, left[k - 1]));
-    // 左栏大多是一行的词条（正文双栏的左栏大多是续行）；每个词条都有右栏的一行与它同高
-    if (ls.length < 0.6 * left.length) continue;
-    const aligned = ls.filter((p) => right.some((q) => Math.abs(q.top - p.top) <= 1.5));
-    if (aligned.length < 4 || aligned.length < 0.8 * ls.length) continue;
-    // 表格从第一条开始：之前只在一栏的行留在正文
-    const first = aligned[0].top;
-    const rows = run.filter((r) => r.l.top >= first - 1.5);
-    const spans = rows.flatMap((r) => r.l.spans);
-    const x0 = Math.min(...spans.map((sp) => sp.x0)) - CELL_MARGIN, x1 = Math.max(...spans.map((sp) => sp.x1)) + CELL_MARGIN;
-    const cx0 = colonCol ? Math.min(...colons.map((c) => c.x0)) : B, cx1 = colonCol ? Math.max(...colons.map((c) => c.x1)) : B;
-    // 词条栏的右界不算挤到词条后面的冒号（“Registered Shareholders :”）：否则冒号栏的左界被推到冒号上，别的行的冒号落进词条栏
-    const leftX1 = Math.max(...left.map((p) => Math.max(...p.spans.filter((sp) => !isColon(sp)).map((sp) => sp.x1), p.x0)));
-    const sameCols = listCols.some((c) => Math.abs(c.A - A) <= 3 && Math.abs(c.B - B) <= 2);
-    const cut = cuts.some((x) => x >= leftX1 - 1 && x <= cx0 + 1);
-    const wraps = rows.length > aligned.length;
-    const numbered = aligned.filter((p) => CLAUSE_LABEL.test(text(p))).length >= 0.5 * aligned.length;
-    if (!sameCols && !cut && !(wraps && !numbered && cx0 > X0 + 0.25 * W)) continue;
-    found?.push({ A, B });
-    const gx = (leftX1 + cx0) / 2;
-    const y0 = Math.min(...spans.map((sp) => sp.top)) - 1, y1 = Math.max(...spans.map((sp) => sp.bottom)) + 1;
-    // 行界：下一条的第一行之上、上一条最后一行之下的正中
-    const ys = [y0];
-    for (const p of aligned.slice(1)) {
-      const above = rows.filter((r) => r.l.top < p.top - 1.5);
-      const lastBottom = Math.max(...above.map((r) => r.l.bottom));
-      ys.push((lastBottom + Math.min(p.top, ...rows.filter((r) => Math.abs(r.l.top - p.top) <= 1.5).map((r) => r.l.top))) / 2);
-    }
-    ys.push(y1);
-    // 编号列：编号与词条之间
-    const nums = rows.map((r) => r.N).filter((p): p is Piece => !!p);
-    const nx = nums.length >= 4 ? (Math.max(...nums.map((p) => p.x1)) + A) / 2 : undefined;
-    const xs = [x0, ...(nx !== undefined ? [nx] : []), gx, ...(colonCol ? [(cx1 + B) / 2] : []), x1];
-    // 行界写成不可见的横线（无横线时上下格会被纵向合并成一格）
-    const hs: HSeg[] = ys.map((y) => ({ y, x0, x1, w: 0, color: "none", src: [] }));
-    out.push({ x0, x1, y0, y1, xs, ys, hs, vs: xs.map((x) => ({ x, y0, y1, w: 0, color: "none", src: [] })), spans, borderless: true });
-    for (const sp of spans) taken.add(sp);
+  for (const [B, count] of ranked) {
+    if (count < 6 || tried.length >= 3) break;
+    if (tried.some((x) => Math.abs(x - B) <= 2)) continue;
+    tried.push(B);
+    out.push(...listAt(B));
   }
   return out;
+
+  function listAt(B: number): TableDraft[] {
+    const atB = (x: number) => Math.abs(x - B) <= 2;
+    // 右栏起点定下来之后重新切块（2026-11-30 认购协议释义表，两条释义被拆出表格、一句话断成两段翻译）：
+    //   - 词条长、与释义只隔不到 1.5 个字宽（“Golden Apple Project” 止于 224 pt，释义 240 pt 起排）时两块连成了一块：
+    //     在右栏起点处切开；
+    //   - 两端对齐的释义行字距被拉大（“inventions,    discoveries,    improvements,”）时一行释义断成几块：
+    //     右栏起点之后的各块并成一块。
+    const regroup = (ps: Piece[]): Piece[] => {
+      const cut: Piece[] = [];
+      for (const p of ps) {
+        const k = p.colon ? -1 : p.spans.findIndex((sp, n) => n > 0 && atB(sp.x0) && sp.x0 - p.spans[n - 1].x1 >= 0.5 * sp.size);
+        if (k < 0) { cut.push(p); continue; }
+        for (const part of [p.spans.slice(0, k), p.spans.slice(k)]) {
+          cut.push({ spans: part, x0: part[0].x0, x1: Math.max(...part.map((sp) => sp.x1)), top: Math.min(...part.map((sp) => sp.top)), bottom: Math.max(...part.map((sp) => sp.bottom)) });
+        }
+      }
+      const out: Piece[] = [];
+      for (const p of cut) {
+        const last = out[out.length - 1];
+        if (last && atB(last.x0) && !p.colon && p.x0 > last.x1 && p.x0 - last.x1 <= Math.max(4 * p.spans[0].size, 0.12 * W)) {
+          last.spans.push(...p.spans); last.x1 = Math.max(last.x1, p.x1); last.top = Math.min(last.top, p.top); last.bottom = Math.max(last.bottom, p.bottom);
+        } else out.push(p);
+      }
+      return out;
+    };
+    const rowsOf = split.map(({ l, ps }) => ({ l, ps: regroup(ps) }));
+    // 词条前另有一列编号（附表 I-C 公司详情：“1.  Name  :  NIT Education Group Limited”，2026-11-30 认购协议）：编号不算词条，
+    // 另成一列；不认的话这样的行有三块，整张清单写不成表，标签一栏、值一栏分成两栏排，值都堆在最后一项下面
+    const numText = (p: Piece) => p.spans.map((sp) => sp.text).join("").trim();
+    const isNum = (p: Piece) => /^\(?(?:\d{1,3}|[a-z]{1,2}|[ivxlc]{1,5})[.)]$/i.test(numText(p));
+    // 左栏起点：右栏起点左侧最常见的块起点（编号块不算）
+    // 只数在右栏起点有一块的行（这一份清单的行；同页另一份清单的左栏起点不算）
+    const lstarts = new Map<number, number>();
+    for (const { ps } of rowsOf) if (ps.some((p) => atB(p.x0))) for (const p of ps) if (p.x1 < B - 6 && !isNum(p)) lstarts.set(Math.round(p.x0), (lstarts.get(Math.round(p.x0)) ?? 0) + 1);
+    const lranked = [...lstarts.entries()].sort((a, b) => b[1] - a[1]);
+    if (!lranked.length) return [];
+    const A = lranked[0][0];
+    const atA = (x: number) => Math.abs(x - A) <= 3;
+    // 编号与词条只隔一个多字宽、连成了一块（“10.Registered Agent”）：在词条起点处切开
+    for (const r of rowsOf) {
+      r.ps = r.ps.flatMap((p) => {
+        const k = p.spans.findIndex((sp, n) => n > 0 && atA(sp.x0) && sp.x0 - p.spans[n - 1].x1 >= 0.3 * sp.size);
+        if (k < 0 || !/^\(?(?:\d{1,3}|[a-z]{1,2}|[ivxlc]{1,5})[.)]$/i.test(p.spans.slice(0, k).map((sp) => sp.text).join("").trim())) return [p];
+        return [p.spans.slice(0, k), p.spans.slice(k)].map((part) => ({ spans: part, x0: part[0].x0, x1: Math.max(...part.map((sp) => sp.x1)),
+          top: Math.min(...part.map((sp) => sp.top)), bottom: Math.max(...part.map((sp) => sp.bottom)) }));
+      });
+    }
+    // 冒号与值在文字层里是一段（“:P.O. Box, Walker House …”）时，右栏起点是冒号，值的续行从冒号后的值起排（再往右一二十 pt）：
+    // 续行的起点也算右栏
+    const colonLed = rowsOf.flatMap(({ ps }) => ps.filter((p) => atB(p.x0) && /^[:：]/.test(p.spans[0].text.trim())));
+    let B2: number | undefined;
+    if (colonLed.length >= 4) {
+      const next = new Map<number, number>();
+      for (const { ps } of rowsOf) if (ps.length === 1 && ps[0].x0 > B + 2 && ps[0].x0 < B + 40) next.set(Math.round(ps[0].x0), (next.get(Math.round(ps[0].x0)) ?? 0) + 1);
+      const top = [...next.entries()].sort((a, b) => b[1] - a[1])[0];
+      if (top && top[1] >= 2) B2 = top[0];
+    }
+    const atRight = (x: number) => atB(x) || (B2 !== undefined && Math.abs(x - B2) <= 2);
+    // 每行：左块（起于 A、止于右栏之前）、右块（起于 B），二者至少有一个，别无他块
+    type Row = { l: Line; L?: Piece; R?: Piece; N?: Piece };
+    const rowOf = ({ l, ps }: { l: Line; ps: Piece[] }): Row | null => {
+      if (!ps.length || ps.length > 3 || l.spans.some((sp) => taken.has(sp))) return null;
+      const L = ps.find((p) => atA(p.x0) && p.x1 < B - 6), R = ps.find((p) => atRight(p.x0));
+      const N = ps.find((p) => p !== L && isNum(p) && p.x1 < A - 4);
+      if ((L ? 1 : 0) + (R ? 1 : 0) + (N ? 1 : 0) !== ps.length || (N && !L)) return null;
+      return { l, L, R, ...(N ? { N } : {}) };
+    };
+    const tables: TableDraft[] = [];
+    let i = 0;
+    while (i < rowsOf.length) {
+      const run: Row[] = [];
+      let j = i;
+      for (; j < rowsOf.length; j++) {
+        const r = rowOf(rowsOf[j]);
+        if (!r) break;
+        // 行距过大（另起一块内容）也结束
+        if (run.length && r.l.top - run[run.length - 1].l.bottom > 3 * r.l.size) break;
+        run.push(r);
+      }
+      i = Math.max(j, i + 1);
+      if (run.length < 8) continue;
+      const left = run.filter((r) => r.L).map((r) => r.L!), right = run.filter((r) => r.R).map((r) => r.R!);
+      if (left.length < 4 || right.length < 4) continue;
+      // 冒号列：有词条的行，右块都以同一位置的冒号开头
+      const withL = run.filter((r) => r.L && r.R);
+      const colons = withL.map((r) => r.R!.colon).filter((c): c is Span => !!c);
+      const colonCol = colons.length >= 4 && colons.length >= 0.8 * withL.length && Math.max(...colons.map((c) => c.x0)) - Math.min(...colons.map((c) => c.x0)) <= 2;
+      const leftW = Math.max(...left.map((p) => p.x1)) - A, rightW = Math.max(...right.map((p) => p.x1)) - B;
+      const text = (p: Piece) => p.spans.map((sp) => sp.text).join("").trim();
+      // 索引：右栏每一块都是与左栏某一行同高的短出处（不折行），这时右栏比左栏窄。
+      // 出处栏不一定在版心 60% 以外：认购协议第 12–13 页的定义术语索引，条款号从版心 57% 处起排（329 pt），
+      // 按释义的门槛（左栏比右栏窄）不成表，整页按双栏切开，术语排一栏、条款号排一栏，相邻几条还并成一段
+      // （2026-12-02）。右栏九成以上是出处（Section / Paragraph … / Preamble、条款号）时也按索引认
+      const shortRefs = right.every((q) => text(q).length <= 40 && left.some((p) => Math.abs(p.top - q.top) <= 1.5));
+      const refLike = right.filter((q) => REFERENCE.test(text(q))).length >= 0.9 * right.length;
+      const isIndex = shortRefs && (index || refLike);
+      if (index && !isIndex) continue;
+      if (!isIndex && leftW >= (colonCol ? 1 : 0.75) * rightW) continue;
+      // 词条：左栏的段首。词条的续行正好在上一行下方一个行距处；新的词条更低（释义多行，或条目之间有段距），
+      // 或者是紧接上一个词条的右引号另起的引号（条目之间没有段距时）。行距取这一段里相邻两行的最小间距。
+      // 右栏不按行距分段：多行释义之后往往没有额外的段距（LTB-07）
+      const steps = run.slice(1).map((r, k) => r.l.top - run[k].l.top).filter((d, k) => d > 0.5 * run[k + 1].l.size);
+      const lineH = steps.length ? Math.min(...steps) : 0;
+      const quoted = (p: Piece, prev: Piece) => /^[“"「『]/.test(text(p)) && /[”"」』]$/.test(text(prev));
+      // 有冒号列时，带冒号的行就是一个条目的第一行（项目名称折行时续行没有冒号，行距也一样）
+      // 索引：右栏有出处的每一行就是一条（一行一条，行距都相同）
+      // 有编号列时，带编号的行就是一个条目的第一行（单倍行距的清单，条目之间没有段距）
+      const numbered1 = run.filter((r) => r.N && r.L);
+      const ls = isIndex
+        ? left.filter((p) => right.some((q) => Math.abs(q.top - p.top) <= 1.5))
+        : numbered1.length >= 4
+        ? numbered1.map((r) => r.L!)
+        : colonCol
+        ? withL.filter((r) => r.R!.colon).map((r) => r.L!)
+        : left.filter((p, k) => k === 0 || p.top - left[k - 1].top > 1.12 * lineH + 0.5 || quoted(p, left[k - 1]));
+      // 左栏大多是一行的词条（正文双栏的左栏大多是续行）；每个词条都有右栏的一行与它同高
+      if (ls.length < 0.6 * left.length) continue;
+      const aligned = ls.filter((p) => right.some((q) => Math.abs(q.top - p.top) <= 1.5));
+      if (aligned.length < 4 || aligned.length < 0.8 * ls.length) continue;
+      // 表格从第一条开始：之前只在一栏的行留在正文
+      const first = aligned[0].top;
+      const rows = run.filter((r) => r.l.top >= first - 1.5);
+      const spans = rows.flatMap((r) => r.l.spans);
+      const x0 = Math.min(...spans.map((sp) => sp.x0)) - CELL_MARGIN, x1 = Math.max(...spans.map((sp) => sp.x1)) + CELL_MARGIN;
+      const cx0 = colonCol ? Math.min(...colons.map((c) => c.x0)) : B, cx1 = colonCol ? Math.max(...colons.map((c) => c.x1)) : B;
+      // 词条栏的右界不算挤到词条后面的冒号（“Registered Shareholders :”）：否则冒号栏的左界被推到冒号上，别的行的冒号落进词条栏
+      const leftX1 = Math.max(...left.map((p) => Math.max(...p.spans.filter((sp) => !isColon(sp)).map((sp) => sp.x1), p.x0)));
+      const sameCols = listCols.some((c) => Math.abs(c.A - A) <= 3 && Math.abs(c.B - B) <= 2);
+      const cut = cuts.some((x) => x >= leftX1 - 1 && x <= cx0 + 1);
+      const wraps = rows.length > aligned.length;
+      const numbered = aligned.filter((p) => CLAUSE_LABEL.test(text(p))).length >= 0.5 * aligned.length;
+      // 出处栏按内容认出的索引不看会不会被切开：一条一行的术语、条款号，写成段落时同样对不上
+      if (!sameCols && !cut && !(wraps && !numbered && cx0 > X0 + 0.25 * W) && !(isIndex && !index)) continue;
+      found?.push({ A, B });
+      const gx = (leftX1 + cx0) / 2;
+      const y0 = Math.min(...spans.map((sp) => sp.top)) - 1, y1 = Math.max(...spans.map((sp) => sp.bottom)) + 1;
+      // 行界：下一条的第一行之上、上一条最后一行之下的正中
+      const ys = [y0];
+      for (const p of aligned.slice(1)) {
+        const above = rows.filter((r) => r.l.top < p.top - 1.5);
+        const lastBottom = Math.max(...above.map((r) => r.l.bottom));
+        ys.push((lastBottom + Math.min(p.top, ...rows.filter((r) => Math.abs(r.l.top - p.top) <= 1.5).map((r) => r.l.top))) / 2);
+      }
+      ys.push(y1);
+      // 编号列：编号与词条之间
+      const nums = rows.map((r) => r.N).filter((p): p is Piece => !!p);
+      const nx = nums.length >= 4 ? (Math.max(...nums.map((p) => p.x1)) + A) / 2 : undefined;
+      const xs = [x0, ...(nx !== undefined ? [nx] : []), gx, ...(colonCol ? [(cx1 + B) / 2] : []), x1];
+      // 行界写成不可见的横线（无横线时上下格会被纵向合并成一格）
+      const hs: HSeg[] = ys.map((y) => ({ y, x0, x1, w: 0, color: "none", src: [] }));
+      tables.push({ x0, x1, y0, y1, xs, ys, hs, vs: xs.map((x) => ({ x, y0, y1, w: 0, color: "none", src: [] })), spans, borderless: true });
+      for (const sp of spans) taken.add(sp);
+    }
+    return tables;
+  }
 }
 
 function coverageH(hs: HSeg[], y: number, xa: number, xb: number): HSeg | null {
@@ -1388,7 +1413,13 @@ function groupParagraphs(lines: Line[], r: Region, ctx?: Ctx): Array<{ lines: Li
         paraEdge[paraEdge.length - 1] = Math.max(paraEdge[paraEdge.length - 1], edges[idx]);
         return;
       }
-      if (sizeOk && gapOk && (!startsBullet || inlineToken) && !hasBigGap(l) && (((wrapped || runOn) && leftOk && !hasBigGap(a, true)) || centered)) {
+      // 单元格里引号还没闭合的词条（释义表的“Transaction / Documents”折成两行，词条格窄、下一个词看起来放得进上一行）：
+      // 下一行是同一个词条，不另起一段（2026-12-02 释义表夹具；另起一段时词条被拆成两段分别翻译）
+      const quoteOpen = !!r.cell && leftOk && !hasBigGap(a, true) && (() => {
+        const t = P.map(lineString).join(" ");
+        return (t.match(/[“「『]/g) ?? []).length > (t.match(/[”」』]/g) ?? []).length;
+      })();
+      if (sizeOk && gapOk && (!startsBullet || inlineToken) && !hasBigGap(l) && (((wrapped || runOn || quoteOpen) && leftOk && !hasBigGap(a, true)) || centered)) {
         P.push(l);
         paraEdge[paraEdge.length - 1] = Math.max(paraEdge[paraEdge.length - 1], edges[idx]);
         return;
@@ -2332,8 +2363,11 @@ function buildTable(t: TableDraft, fills: FillRect[], originX: number, ctx: Ctx)
           const contentTop = lines[0].top, contentBottom = lines[lines.length - 1].bottom;
           const topGap = contentTop - box.y0, bottomGap = box.y1 - contentBottom;
           const h = box.y1 - box.y0;
-          if (topGap > 0.15 * h && Math.abs(topGap - bottomGap) <= Math.max(3, 0.12 * h)) cell.vAlign = "center";
-          else if (bottomGap < 0.5 * lines[0].size && topGap > 0.3 * h) cell.vAlign = "bottom";
+          // 由清单改写的无框线表（释义表、术语索引、“标签：值”）：每一行的词条与释义首行同高，各格一律顶端对齐、
+          // 段前距从同一条行界量起，首行就一直同高。原来按原文的上下留白判断：两行的释义上下留白相近，被设成垂直居中，
+          // 译文变成一行时落到格子中间，比词条低半行（2026-12-02 认购协议“US$”一行，译文“指美元，即美国的法定货币”）
+          if (!t.borderless && topGap > 0.15 * h && Math.abs(topGap - bottomGap) <= Math.max(3, 0.12 * h)) cell.vAlign = "center";
+          else if (!t.borderless && bottomGap < 0.5 * lines[0].size && topGap > 0.3 * h) cell.vAlign = "bottom";
           // 单元格内容从上边框下方开始（边框线宽占据单元格空间）
           const { paras } = layoutLines(lines, region, box.y0 + (cell.borders.top?.width ?? 0), ctx);
           if (cell.vAlign !== "top" && paras.length) paras[0].spaceBefore = 0;
@@ -2361,7 +2395,7 @@ function buildTable(t: TableDraft, fills: FillRect[], originX: number, ctx: Ctx)
  * 逐字母加宽排的词（"W I T N E S S E T H"）每个字母下面一小段线：相距不到一个字宽的几段合起来算一条。
  * 表格里的文字（keep）不动：表格已按原来的文字项分好格。
  */
-function splitUnderlinedParts(spans: Span[], segs: Seg[], used: Set<Seg>, keep: Set<Span>): Span[] {
+function splitUnderlinedParts(spans: Span[], segs: Seg[], used: Set<Seg>, keep: Set<Span>, parts?: Map<Span, Span[]>): Span[] {
   const hs = mergeH(segs.filter((s) => !used.has(s)));
   if (!hs.length) return spans;
   const out: Span[] = [];
@@ -2409,14 +2443,17 @@ function splitUnderlinedParts(spans: Span[], segs: Seg[], used: Set<Seg>, keep: 
       };
     };
     let at = 0;
+    const made: Span[] = [];
     for (const [a, b] of cuts) {
       const before = piece(at, a, false), mid = piece(a, b, true);
-      if (before) out.push(before);
-      if (mid) out.push(mid);
+      if (before) made.push(before);
+      if (mid) made.push(mid);
       at = b;
     }
     const rest = piece(at, chars.length, false);
-    if (rest) out.push(rest);
+    if (rest) made.push(rest);
+    out.push(...made);
+    parts?.set(s, made);
   }
   return out;
 }
@@ -2892,7 +2929,18 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
     tables.push(...detectRuledTables(pg, used, inTable));
     tables.push(...detectSideBySide(pg, used, inTable));
     if (!bgs.length) tables.push(...detectDefinitionList(pg, inTable, docGutterX, listCols));
-    pg.spans = splitUnderlinedParts(pg.spans, pg.segs, used, inTable);
+    // 由清单改写的无框线表（释义表）里的文字也按下划线切开：释义一行里只有“Section 5.1”带下划线，这一行在文字层里是一项
+    // （2026-12-02 认购协议第 12 页释义写成表格后，“Section 5.1”的下划线没切出来，成了表格后面的一条分隔线）。
+    // 有框线的表照旧不切；切开的几段替换表格里原来那一项
+    const lists = tables.filter((t) => t.borderless);
+    const listSpans = new Set(lists.flatMap((t) => t.spans));
+    const parts = new Map<Span, Span[]>();
+    pg.spans = splitUnderlinedParts(pg.spans, pg.segs, used, new Set([...inTable].filter((sp) => !listSpans.has(sp))), parts);
+    for (const [whole, pieces] of parts) {
+      if (!listSpans.has(whole)) continue;
+      for (const t of lists) if (t.spans.includes(whole)) t.spans = t.spans.flatMap((sp) => (sp === whole ? pieces : [sp]));
+      for (const sp of pieces) inTable.add(sp);
+    }
     const free = pg.spans.filter((s) => !inTable.has(s));
     // 删除线 / 下划线也标在表格单元格里的文字上（2026-11-26 LTB-03 附件一：表内整行删除线丢失，原来只看表格外的文字）；
     // 没对上任何文字的线照旧

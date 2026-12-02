@@ -3073,6 +3073,80 @@ await test("释义清单、封面的“项目 : 内容”清单写成无边框�
   }
 });
 
+await test("一页两份清单、释义跨页（2026-12-02 认购协议第 12 页）：页首的续行并进上一页那一格，后面六条释义一条一行，术语索引一条一行；“Warranties”一行的右格就是它的释义；多一行续行配对不变；各格顶端对齐，译文长短变了首行仍与词条同高", async () => {
+  // 1.4.1 只按页上最常见的右栏起点（术语索引的 329 pt）找释义表，释义那一份（240 pt）从没被看过，整页按双栏切开：
+  // 左栏连排六个词条，右栏连排七段释义（第一段是上一页“Taxes”的续行）
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const run = promisify(execFile);
+  const soffice = process.env.SOFFICE_PATH || "soffice";
+  const hasSoffice = await run(soffice, ["--version"]).then(() => true, () => false);
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pdf2word-defpages-"));
+  const text = (s: string) => (s.replace(/<\/w:p>|<w:br[^>]*\/>/g, "<w:t> </w:t>").match(/<w:t[^>]*>[^<]*<\/w:t>/g) ?? []).map((t) => t.replace(/<[^>]+>/g, "")).join("").replace(/ +/g, " ").trim();
+  const terms = ["“Transaction Documents”", "“United States” or “US”", "“US GAAP”", "“US$”", "“Warranties”", "“Lakeshore”"];
+  for (const [name, tail] of [["definitions-pages.pdf", "charge thereon;"], ["definitions-pages-long.pdf", "claimed in respect thereof;"]] as const) {
+    const pdf = await fixture(name);
+    for (const mode of ["exact", "flow"] as const) {
+      const { data, report } = await pdfToDocx(pdf, { mode });
+      const xml = new ZipPackage(data).readText("word/document.xml");
+      const rowsXml = (xml.match(/<w:tbl>[\s\S]*?<\/w:tbl>/g) ?? []).flatMap((t) => t.match(/<w:tr[ >][\s\S]*?<\/w:tr>/g) ?? []);
+      const rows = rowsXml.map((r) => (r.match(/<w:tc>[\s\S]*?<\/w:tc>/g) ?? []).map(text));
+      const row = (term: string) => rows.find((r) => r[0] === term);
+      for (const term of terms) {
+        const r = row(term);
+        assert(r && r.length === 2 && r[1].startsWith("means "), `${name} ${mode}：${term} 与它的释义同在一行：${JSON.stringify(r)}`);
+      }
+      eq(rows.findIndex((r) => r[0] === terms[5]) - rows.findIndex((r) => r[0] === terms[0]), 5, `${name} ${mode}：六条释义一条一行、顺序不变`);
+      const w = row("“Warranties”")![1];
+      assert(w.includes("Section 5.1") && w.includes("Schedule III"), `${name} ${mode}：“Warranties”右格是它自己的释义：${w}`);
+      assert(row("“US$”")![1].startsWith("means United States dollars"), `${name} ${mode}：“US$”右格是它自己的释义`);
+      // 表格里只在“Section 5.1”下面的线：切出来作字符下划线，不成为表格后面的分隔线
+      const wx = rowsXml.find((r) => text(r).startsWith("“Warranties”"))!;
+      for (const ref of ["Section 5.1", "Schedule III"]) {
+        assert(new RegExp(`<w:u w:val="single"/>(?:(?!</w:r>)[\\s\\S])*<w:t[^>]*>${ref}</w:t>`).test(wx), `${name} ${mode}：“${ref}”带下划线、单独成一段文字`);
+      }
+      assert(!/<w:pBdr>/.test(xml), `${name} ${mode}：下划线不变成分隔线`);
+      // 术语索引：术语与条款号一条一行
+      assert(row("“Benefit Plan”")?.[1] === "Paragraph 15.2 of Schedule III" && row("“Third Party Claim”")?.[1] === "Section 9.5(A)", `${name} ${mode}：术语索引一条一行`);
+      eq(report.columnPages, 0, `${name} ${mode}：没有页按双栏切开`);
+      // 清单表的格一律顶端对齐（不垂直居中），每一行都不跨页
+      const listRows = rowsXml.filter((r) => terms.some((t) => text(r).startsWith(t)));
+      assert(listRows.every((r) => !/<w:vAlign /.test(r) && /<w:cantSplit\/>/.test(r)), `${name} ${mode}：释义行顶端对齐、不跨页`);
+      if (mode === "exact") continue;
+      // 页首的续行并进上一页“Taxes”那一格（可编辑排版）
+      const taxes = row("“Taxes” or “Taxation”");
+      assert(taxes?.[1].startsWith("means and includes all forms of tax") && taxes[1].endsWith(tail), `${name} ${mode}：续行并进“Taxes”那一格：${taxes?.[1].slice(-60)}`);
+      const paras = (xml.replace(/<w:tbl>[\s\S]*?<\/w:tbl>/g, "").match(/<w:p[ >][\s\S]*?<\/w:p>/g) ?? []).map(text);
+      assert(!paras.some((p) => p.startsWith("by any governmental authority")), `${name} ${mode}：续行不另成一段`);
+      if (!hasSoffice || name !== "definitions-pages.pdf") continue;
+      // 渲染核对：把“US$”的两行释义换成一行（译文变短），“Warranties”的释义加长两行；首行仍与词条同高，出处与词条同页
+      const zip = new ZipPackage(data);
+      zip.write("word/document.xml", Buffer.from(xml
+        .replace("means United States dollars, the lawful currency of the United States;", "means United States dollars;")
+        .replace(/>; and<\/w:t>/, ">, in each case as qualified by the Disclosure Schedule and as repeated on each day up to and including the Closing Date; and</w:t>"), "utf8"));
+      const f = path.join(dir, "defpages.docx");
+      await fs.writeFile(f, zip.toBuffer());
+      await run(soffice, ["--headless", "--convert-to", "pdf", "--outdir", dir, f], { timeout: 120000 }).catch(() => {});
+      const out = await fs.readFile(path.join(dir, "defpages.pdf")).catch(() => null);
+      assert(out, "LibreOffice 应能渲染");
+      const pages = await extractPdf(out!);
+      const find = (re: RegExp) => pages.flatMap((pg, k) => pg.spans.filter((sp) => re.test(sp.text)).map((sp) => ({ k, sp })));
+      for (const [term, meaning] of [[/US\$”/, /^means United States dollars/], [/Warranties”/, /^means the representations/]] as const) {
+        const tt = find(term), mm = find(meaning);
+        assert(tt.length && mm.length, `渲染后找得到 ${term} 与它的释义`);
+        const [a, b] = [tt[tt.length - 1], mm[0]];
+        assert(a.k === b.k && Math.abs(a.sp.baseline - b.sp.baseline) <= 1.5, `${term} 的释义首行与词条同高：词条第 ${a.k + 1} 页 ${a.sp.baseline.toFixed(1)}，释义第 ${b.k + 1} 页 ${b.sp.baseline.toFixed(1)}`);
+      }
+      const warr = find(/Warranties”/), k = warr[warr.length - 1].k;
+      const pageText = pages[k].spans.map((sp) => sp.text).join("").replace(/\s+/g, "");
+      assert(pageText.includes("underSection5.1andScheduleIII,ineachcase") && pageText.includes("uptoandincludingtheClosingDate;and"), `“Warranties”的释义（含 Section 5.1、Schedule III）与词条同页：第 ${k + 1} 页`);
+    }
+  }
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
 await test("协议的目录、罗马数字页码与下划线（2026-11-27 APA）：目录一条一段、页码前是带点状前导符的右对齐制表位；罗马数字页码写进前置部分的页脚，正文另起一节从 1 编页；附表、附件清单另起一页；只在被定义的词下面的线是字符下划线，定义条款不断开；定义术语索引写成两列表格", async () => {
   const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
   const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
