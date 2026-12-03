@@ -3230,6 +3230,55 @@ await test("协议的目录、罗马数字页码与下划线（2026-11-27 APA）
   }
 });
 
+await test("专利公报的页码（patent-lead.pdf，2026-12-03 WO2017038541A1 译文第 2 页、页码）：原文第 3 页印 1、扉页和续页不印时，前两页一节、用首页的页眉页脚不显示页码；说明书另起一节（下一页）从 1 编页；没有从 0 起的页码", async () => {
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const run = promisify(execFile);
+  const soffice = process.env.SOFFICE_PATH || "soffice";
+  const hasSoffice = await run(soffice, ["--version"]).then(() => true, () => false);
+  const pdf = await fixture("patent-lead.pdf");
+  const { data, report } = await pdfToDocx(pdf, { mode: "flow" });
+  eq(report.textCoverage, 1, `文字完整：${report.missing}`);
+  const zip = new ZipPackage(data);
+  const xml = zip.readText("word/document.xml");
+  const sects = xml.match(/<w:sectPr>[\s\S]*?<\/w:sectPr>/g) ?? [];
+  const show = sects.map((x) => (x.match(/<w:pgNumType[^>]*>|w:val="continuous"|<w:headerReference[^>]*>/g) ?? []).join(" ")).join(" ‖ ");
+  assert(!/<w:pgNumType w:start="0"\/>/.test(xml), `没有从 0 起的页码：${show}`);
+  const body = sects.findIndex((x) => /<w:pgNumType w:start="1"\/>/.test(x));
+  assert(body > 0 && !/w:val="continuous"/.test(sects[body]), `说明书一节从下一页开始、从 1 编页：${show}`);
+  // 说明书之前的节：每种页眉页脚都引用不带页码域的部件；说明书一节的默认页眉带页码域
+  const rels = zip.readText("word/_rels/document.xml.rels");
+  const part = (rid: string) => zip.readText(`word/${rels.match(new RegExp(`Id="${rid}"[^>]*Target="([^"]+)"`))?.[1] ?? rels.match(new RegExp(`Target="([^"]+)"[^>]*Id="${rid}"`))?.[1]}`);
+  const refs = (x: string) => [...x.matchAll(/<w:(header|footer)Reference w:type="(\w+)" r:id="(\w+)"\/>/g)].map((m) => ({ kind: m[1], type: m[2], rid: m[3] }));
+  for (const x of sects.slice(0, body)) {
+    const r = refs(x);
+    assert(r.some((h) => h.kind === "header" && h.type === "default"), `扉页、续页一节有自己的默认页眉：${show}`);
+    for (const h of r) assert(!/PAGE/.test(part(h.rid)), `扉页、续页一节的${h.kind}（${h.type}）不带页码：${show}`);
+  }
+  const bodyHeader = refs(sects[body]).find((h) => h.kind === "header" && h.type === "default");
+  assert(bodyHeader && /PAGE/.test(part(bodyHeader.rid)) && /WO 2017\/000541/.test(part(bodyHeader.rid)), `说明书的页眉带页码域`);
+  if (!hasSoffice) return;
+  // LibreOffice 渲染：6 页；第 1、2 页没有页眉里的页码，第 3–6 页页眉印 1–4
+  const dir = await fs.mkdtemp(path.join(tmp, "patent-lead-"));
+  const f = path.join(dir, "patent-lead.docx");
+  await fs.writeFile(f, data);
+  await run(soffice, ["--headless", "--convert-to", "pdf", "--outdir", dir, f], { timeout: 120000 }).catch(() => {});
+  const out = await fs.readFile(path.join(dir, "patent-lead.pdf")).catch(() => null);
+  assert(out, "LibreOffice 应能渲染");
+  const pages = await extractPdf(out!);
+  eq(pages.length, 6, "页数与原文相同");
+  // 页顶第一行（与最靠上的字同一行，相差 3pt 以内）
+  const headLine = (k: number) => {
+    const ss = pages[k].spans.filter((sp) => sp.text.trim());
+    const top = Math.min(...ss.map((sp) => sp.top));
+    return ss.filter((sp) => sp.top - top < 3).sort((a, b) => a.x0 - b.x0).map((sp) => sp.text).join(" ").replace(/\s+/g, " ").trim();
+  };
+  for (const k of [0, 1]) assert(!/PCT\/JP2016/.test(headLine(k)), `第 ${k + 1} 页没有说明书的页眉：${headLine(k)}`);
+  for (let k = 2; k < 6; k++) assert(new RegExp(`WO 2017/000541 ${k - 1} PCT/JP2016/000451`).test(headLine(k)), `第 ${k + 1} 页页眉印 ${k - 1}：${headLine(k)}`);
+});
+
 // ---------------------------------------------------------------------------
 
 await fs.rm(tmp, { recursive: true, force: true });

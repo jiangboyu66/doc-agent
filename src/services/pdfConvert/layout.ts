@@ -151,6 +151,8 @@ export interface SectionProps {
   restart?: boolean;
   /** 前置部分的第一节（前面有封面）：从下一页开始，按罗马数字从前置部分第一页印的数编起 */
   frontStart?: boolean;
+  /** 印页码之前的几页（专利公报的扉页和续页）的节：这几页都用首页的页眉页脚，不显示页码 */
+  lead?: boolean;
   /** 本节的纸张大小（与全文不同时：横向的附图页夹在纵向的页中间）；省略时用全文的 */
   pageW?: number;
   pageH?: number;
@@ -194,6 +196,12 @@ export interface DocModel {
    * bodyStart：正文第一页的页码
    */
   front?: { headers: HeaderSet; footers: HeaderSet; fmt: "lowerRoman" | "upperRoman"; start: number; bodyStart: number };
+  /**
+   * 印刷页码从第 page 页（从 0 起）才是 1、前面几页不印页码时（原文第 3 页印 1）：Word 的页码不能从负数起，
+   * 前面几页单独成节（用首页的页眉页脚），正文一节从这一页起、从 1 编页。footer：这几页是否也用首页的页脚
+   * （首页页脚里收了首页的注释时不用）
+   */
+  lead?: { page: number; footer: boolean };
   /** 需要告诉用户的版面取舍（如写不进 Word 页眉页脚的内容） */
   notes?: string[];
 }
@@ -3036,7 +3044,8 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
     if (!force && sectKey(next) === sectKey(curSection)) return 0;
     blocks.push(tinyPara({ sectionEnd: curSection }));
     // 分栏节沿用本页的纸张大小（横向页面上的分栏仍是横向）；它接着上一节排，不另起一页
-    curSection = { ...next, pageW: curSection.pageW, pageH: curSection.pageH, titlePg: flow && curPage === 0, ...(front && curPage >= front.first && curPage <= front.last ? { front: true } : {}) };
+    curSection = { ...next, pageW: curSection.pageW, pageH: curSection.pageH, titlePg: flow && curPage === 0, ...(front && curPage >= front.first && curPage <= front.last ? { front: true } : {}),
+      ...(lead !== undefined && curPage < lead ? { lead: true } : {}) };
     return TINY;
   };
 
@@ -3155,6 +3164,8 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
   let furniture: Furniture | undefined;
   /** 前置部分（罗马数字页码的几页）：单独一节，正文另起一节从 1 编页 */
   let front: FrontMatter | undefined;
+  /** 印刷页码是 1 的第一页（前面的页不印页码，见 DocModel.lead）：前面几页一节，正文从这一页另起一节、从 1 编页 */
+  let lead: number | undefined;
   if (flow && pages.length > 1) {
     furniture = settleFurniture(floating, pre.map((x) => x.pg.height / 2), pre.map((x) => x.pg.index + 1));
     // 前置部分之后还有正文页才分节（整份文件都是罗马数字页码时就是一节）
@@ -3162,6 +3173,13 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
       front = furniture.front;
       // 前置部分从第一页开始时，第一节就是它；前面有封面时封面另成一节
       if (front.first === 0) curSection.front = true;
+    }
+    // 印刷页码 = 页序号 + pageNumStart；它是负数时第 1 - pageNumStart 页才印 1（扉页、续页不印）。
+    // 有前置部分时正文已另起一节，不再分
+    const start = furniture.pick?.pageNumStart;
+    if (!front && start !== undefined && start < 0 && 1 - start < pages.length) {
+      lead = 1 - start;
+      curSection.lead = true;
     }
     floating.forEach((_, i) => { floating[i] = furniture!.keep[i]; });
     // 写不进 Word 页眉页脚的页眉页脚（另一节的页眉、Bates 号）：不回正文，文字计入完整性校验，notes 里说明
@@ -3337,13 +3355,13 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
     // 前置部分的第一页（前面有封面）：封面一节到此结束，前置部分一节从下一页开始、按罗马数字编页；
     // 正文的第一页：前置部分一节到此结束，正文一节从下一页开始、从 1 编页（分节符本身换页，不再另加分页）
     const frontStart = !!front && pi > 0 && pi === front.first;
-    const bodyStart = !!front && pi === front.last + 1;
+    const bodyStart = (!!front && pi === front.last + 1) || pi === lead;
     if (frontStart) {
       blocks.push(tinyPara({ sectionEnd: { ...curSection } }));
       curSection = { ...curSection, front: true, frontStart: true, titlePg: false };
     } else if (bodyStart) {
-      blocks.push(tinyPara({ sectionEnd: { ...curSection, front: true } }));
-      curSection = { ...curSection, front: undefined, frontStart: undefined, titlePg: false, restart: true };
+      blocks.push(tinyPara({ sectionEnd: { ...curSection, ...(front ? { front: true } : { lead: true }) } }));
+      curSection = { ...curSection, front: undefined, frontStart: undefined, lead: undefined, titlePg: false, restart: true };
     }
     // 页顶的窄条（公开号、条码）落在正文区域里的扫描页：同样从新的一页开始，窄条才在页顶（见 ScanPlan.topStrip）。
     // 落在页眉区域的（其他页的正文都排在它下面）写进这一页的页眉，不占正文，不必换页
@@ -3885,6 +3903,11 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
       r.field === "PAGE" && r.fieldFormat ? romanAt(i, r.fieldFormat === "ROMAN")
         : r.field === "PAGE" ? String(i + hfOut.start) : r.tab ? "" : r.text).join("")).join("\n");
     pre.forEach((_, i) => {
+      // 印页码之前的几页（lead）：扉页以外的页用首页的页眉；首页的页脚里有首页的注释时这几页没有页脚
+      if (lead !== undefined && i > 0 && i < lead) {
+        rasterText.push(shown(hfOut.headers.first, i), notes.length ? "" : shown(hfOut.footers.first, i));
+        return;
+      }
       const part = i === 0 && hfOut.headers.first ? "first" : hfOut.headers.even && (i + hfOut.start) % 2 === 0 ? "even" : "default";
       // 前置部分的页（封面用首页的那一套，与正文相同）
       if (fo && front && i >= front.first && i <= front.last && part !== "first") {
@@ -3911,8 +3934,9 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
     },
     rasterText: rasterText.join("\n"),
     mode: ctx.mode,
-    ...(hfOut ? { headers: hfOut.headers, footers: hfOut.footers, pageNumStart: hfOut.front ? undefined : hfOut.pageNumStart, headerDist, footerDist } : {}),
+    ...(hfOut ? { headers: hfOut.headers, footers: hfOut.footers, pageNumStart: hfOut.front || lead !== undefined ? undefined : hfOut.pageNumStart, headerDist, footerDist } : {}),
     ...(hfOut?.front ? { front: hfOut.front } : {}),
+    ...(lead !== undefined ? { lead: { page: lead, footer: !notes.length } } : {}),
     ...(furniture?.notes.length ? { notes: furniture.notes } : {}),
   };
 }

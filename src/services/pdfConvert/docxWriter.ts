@@ -320,11 +320,21 @@ class Writer {
     // 前置部分的节引用前置部分的部件（首页 / 封面那一套与正文共用），其余的节引用正文的部件
     const parts = this.hfParts.filter((h) => (s.front && m.front
       ? h.front || (h.type === "first" && !this.hfParts.some((x) => x.front && x.kind === h.kind && x.type === "first"))
+      : s.lead && m.lead ? !h.front && h.type === "first"
       : !h.front));
-    const refs = parts.length ? parts.map((h) => `<w:${h.kind}Reference w:type="${h.type}" r:id="${h.rid}"/>`).sort((a, b) => (a.startsWith("<w:header") ? 0 : 1) - (b.startsWith("<w:header") ? 0 : 1)).join("") : "";
-    // 页码不能从负数起（原文第 3 页印 1、前两页不印时，起始页码算出来是 -1）：从 0 起，正文页码比原文大 1。
+    // 印页码之前的几页（扉页、续页）的节：每页都用首页的页眉页脚（不带页码）。首页页脚收了首页的注释时，
+    // 其余几页不引用页脚（第一节没有可继承的，这几页就没有页脚）
+    const evenOdd = this.hfParts.some((h) => h.type === "even");
+    const refList = s.lead && m.lead
+      ? parts.flatMap((h) => (h.kind === "footer" && !m.lead!.footer ? [h]
+        : [h, { ...h, type: "default" as const }, ...(evenOdd ? [{ ...h, type: "even" as const }] : [])]))
+      : parts;
+    const refs = refList.length ? refList.map((h) => `<w:${h.kind}Reference w:type="${h.type}" r:id="${h.rid}"/>`).sort((a, b) => (a.startsWith("<w:header") ? 0 : 1) - (b.startsWith("<w:header") ? 0 : 1)).join("") : "";
+    // 页码不能从负数起（原文第 3 页印 1、前两页不印时，起始页码算出来是 -1）：前两页另成一节（m.lead），
+    // 正文一节从它第一页印的 1 编起。
     // 有前置部分时：前置部分的第一节按罗马数字、从它第一页印的数编起（封面另成一节）；正文第一节重新从正文的页码编起
-    const pgNum = s.restart && m.front ? `<w:pgNumType w:start="${Math.max(0, m.front.bodyStart)}"/>`
+    const pgNum = s.restart && m.lead ? '<w:pgNumType w:start="1"/>'
+      : s.restart && m.front ? `<w:pgNumType w:start="${Math.max(0, m.front.bodyStart)}"/>`
       : (s.frontStart || (first && s.front)) && m.front ? `<w:pgNumType w:fmt="${m.front.fmt}" w:start="${Math.max(1, m.front.start)}"/>`
       : s.front && m.front ? `<w:pgNumType w:fmt="${m.front.fmt}"/>`
       : first && m.pageNumStart !== undefined ? `<w:pgNumType w:start="${Math.max(0, m.pageNumStart)}"/>` : "";
