@@ -1505,5 +1505,10 @@ function lineBoxes(glyphs: Box[], minGlyphs = 12, minWidth = 150): Box[] {
  */
 export function looksLikeText(sc: Pick<ScanSplit, "textLines" | "glyphCount" | "graphicArea"> & Partial<Pick<ScanSplit, "wordLines" | "figureArea">>, blocks = false): boolean {
   if (sc.textLines >= 12 || (sc.graphicArea < 0.05 && sc.glyphCount >= 60)) return true;
-  return blocks && (sc.wordLines ?? 0) >= 6 && (sc.figureArea ?? 1) < 0.15 && sc.glyphCount >= 100;
+  if (!blocks) return false;
+  // 只有两三行正文的签署页（"IN WITNESS WHEREOF…"两行、公司名、"By:""Title:"和签名、页脚的“[Signature Page …]”）：
+  // 短行不到 6 行，原来判成附图页，整页保留成图、不做文字识别（Project Panther APA 第 100、101 页，2026-12-03：成行的字 3 行、
+  // 短行 4 行，附图区域 0.02、0.03）。附图区域不到页面的二十分之一、又有三行以上长行的，也是文字页
+  return ((sc.wordLines ?? 0) >= 6 && (sc.figureArea ?? 1) < 0.15 && sc.glyphCount >= 100) ||
+    (sc.textLines >= 3 && (sc.figureArea ?? 1) < 0.05 && sc.glyphCount >= 100);
 }

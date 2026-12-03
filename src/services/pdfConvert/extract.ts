@@ -169,6 +169,8 @@ export interface PageModel {
   turnedImages?: number;
   /** 页面框与唯一的整页扫描图横竖互换：按扫描图的大小和方向取了这一页（宽高与 PDF 的页面框不同） */
   reoriented?: boolean;
+  /** 分层压缩的扫描页（彩色底图 + 蒙版文字层）：蒙版已合成进底图，按扫描图处理（见 flattenLayers） */
+  layeredScan?: boolean;
 }
 
 type M = [number, number, number, number, number, number];
@@ -313,6 +315,51 @@ function cropPixels(d: { data: Uint8Array | Uint8ClampedArray; w: number; h: num
   const w = c1 - c0, h = r1 - r0, out = new Uint8Array(w * h * d.ch);
   for (let y = 0; y < h; y++) out.set(d.data.subarray(((r0 + y) * d.w + c0) * d.ch, ((r0 + y) * d.w + c1) * d.ch), y * w * d.ch);
   return { data: out, w, h, ch: d.ch };
+}
+
+/**
+ * 分层压缩扫描页的合成：把落在底图上的 1 位图像蒙版按各自的墨色画进底图的像素（底图已转正，box 是它在页面上的位置，
+ * y 向下）。蒙版的约定与 compositeMasks 相同：位为 0 处着色。返回合成后的 PNG、灰度位图（墨迹 < 128）和用掉的蒙版；
+ * 没有一张蒙版落在底图上时返回 null。
+ */
+export function flattenLayers(pixels: { data: Uint8Array | Uint8ClampedArray; w: number; h: number; ch: 1 | 3 | 4 }, box: { x0: number; y0: number; x1: number; y1: number },
+  masks: MaskBox[]): { png: Buffer; gray: Uint8Array; w: number; h: number; used: Set<MaskBox> } | null {
+  const { w, h, ch } = pixels;
+  const bw = box.x1 - box.x0, bh = box.y1 - box.y0;
+  if (w <= 0 || h <= 0 || bw <= 0 || bh <= 0) return null;
+  const tol = 0.02 * Math.max(bw, bh);
+  const layers = masks.filter((m) => !m.vector && m.x0 >= box.x0 - tol && m.x1 <= box.x1 + tol && m.y0 >= box.y0 - tol && m.y1 <= box.y1 + tol);
+  if (!layers.length) return null;
+  const out = new Uint8Array(w * h * 3);
+  for (let i = 0, j = 0; i < w * h; i++, j += ch) {
+    if (ch === 1) { out[3 * i] = out[3 * i + 1] = out[3 * i + 2] = pixels.data[j]; }
+    else { out[3 * i] = pixels.data[j]; out[3 * i + 1] = pixels.data[j + 1]; out[3 * i + 2] = pixels.data[j + 2]; }
+  }
+  for (const m of layers) {
+    const col = /^[0-9a-f]{6}$/i.test(m.color) ? m.color : "000000";
+    const r = parseInt(col.slice(0, 2), 16), g = parseInt(col.slice(2, 4), 16), b = parseInt(col.slice(4, 6), 16);
+    const c0 = Math.max(0, Math.floor(((m.x0 - box.x0) / bw) * w)), c1 = Math.min(w, Math.ceil(((m.x1 - box.x0) / bw) * w));
+    const r0 = Math.max(0, Math.floor(((m.y0 - box.y0) / bh) * h)), r1 = Math.min(h, Math.ceil(((m.y1 - box.y0) / bh) * h));
+    const rb = Math.ceil(m.w / 8);
+    const { ox, oy, a, b: bb, c, d } = m.inv;
+    for (let py = r0; py < r1; py++) {
+      const Y = box.y0 + ((py + 0.5) / h) * bh - oy;
+      for (let px = c0; px < c1; px++) {
+        const X = box.x0 + ((px + 0.5) / w) * bw - ox;
+        const u = a * X + bb * Y, v = c * X + d * Y;
+        if (u < 0 || u >= 1 || v < 0 || v >= 1) continue;
+        if (m.bits) {
+          const mx = Math.min(m.w - 1, Math.floor(u * m.w)), my = Math.min(m.h - 1, Math.floor((1 - v) * m.h));
+          if (m.bits[my * rb + (mx >> 3)] & (0x80 >> (mx & 7))) continue;
+        }
+        const k = 3 * (py * w + px);
+        out[k] = r; out[k + 1] = g; out[k + 2] = b;
+      }
+    }
+  }
+  const gray = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) gray[i] = Math.round(0.299 * out[3 * i] + 0.587 * out[3 * i + 1] + 0.114 * out[3 * i + 2]);
+  return { png: encodePng(w, h, out, 3), gray, w, h, used: new Set(layers) };
 }
 
 /**
@@ -462,6 +509,9 @@ async function extractPage(page: any, index: number, OPS: any, Util: any, opts: 
   let scanned = null as { gray: { data: Uint8Array | Uint8ClampedArray; w: number; h: number }; box: { x0: number; y0: number; x1: number; y1: number }; image: ImageBox } | null;
   let scanPages = 0;
   let lone = null as { gray: { data: Uint8Array | Uint8ClampedArray; w: number; h: number }; image: ImageBox } | null;
+  // 铺满页面的彩色 / 灰阶底图（只有一张时）：分层压缩的扫描页的底层，像素留到页末与蒙版层合成（见 flattenLayers）
+  let colorPage = null as { pixels: { data: Uint8Array | Uint8ClampedArray; w: number; h: number; ch: 1 | 3 | 4 }; box: { x0: number; y0: number; x1: number; y1: number }; image: ImageBox; swapped: boolean } | null;
+  let colorPages = 0;
 
   // ---------- 操作符遍历：图形、图片、文字颜色 ----------
   // dash / cap / join / ca / CA / pattern：只用于记下矢量路径的样式（VectorPath），不影响文字与图形的识别
@@ -597,7 +647,13 @@ async function extractPage(page: any, index: number, OPS: any, Util: any, opts: 
     const x0 = Math.min(ox, ux, vx, qx), x1 = Math.max(ox, ux, vx, qx), y0 = Math.min(oy, uy, vy, qy), y1 = Math.max(oy, uy, vy, qy);
     if (x1 - x0 < 0.05 && y1 - y0 < 0.05) return;
     const w = img?.width | 0, h = img?.height | 0;
-    const bits = img?.data instanceof Uint8Array && w > 0 && h > 0 && img.data.length >= Math.ceil(w / 8) * h ? img.data : null;
+    // pdf.js 解出的 JBIG2 蒙版是 Uint8ClampedArray（其他编码是 Uint8Array）。原来只认 Uint8Array，JBIG2 蒙版因此没有位图、
+    // 被当成"填满整个单位方块"的纯色蒙版，按填充色整块涂满：分层压缩的扫描签署页上，墨色为黑的文字层成了一块块黑色矩形
+    // （Project Panther APA 第 100、101 页，2026-12-03）。有图却读不出位图的蒙版不画：丢一层字也比盖上一块黑强
+    const raw = img?.data instanceof Uint8Array || img?.data instanceof Uint8ClampedArray ? img.data : null;
+    if (img && !raw) return;
+    const bits = raw && w > 0 && h > 0 && raw.length >= Math.ceil(w / 8) * h ? new Uint8Array(raw.buffer, raw.byteOffset, raw.length) : null;
+    if (img && !bits) return;
     model.masks.push({
       x0, y0, x1, y1, color: gs.fill, bits, w: bits ? w : 1, h: bits ? h : 1,
       inv: { ox, oy, a: (vy - oy) / det, b: -(vx - ox) / det, c: -(uy - oy) / det, d: (ux - ox) / det },
@@ -654,6 +710,14 @@ async function extractPage(page: any, index: number, OPS: any, Util: any, opts: 
       } else if (dec!.ch === 1 && straight && box.x1 - box.x0 >= 0.85 * model.height && box.y1 - box.y0 >= 0.85 * model.width) {
         // 铺满"横竖互换的页面"的扫描图：页面框可能弄反了，读完整页再看（见页末）
         lone = { gray: { data: dec!.data, w: dec!.w, h: dec!.h }, image: im };
+      }
+      if (dec!.ch !== 1 && straight) {
+        const normal = box.x1 - box.x0 >= 0.85 * model.width && box.y1 - box.y0 >= 0.85 * model.height;
+        const swapped = !normal && box.x1 - box.x0 >= 0.85 * model.height && box.y1 - box.y0 >= 0.85 * model.width;
+        if (normal || swapped) {
+          colorPages++;
+          colorPage = colorPages === 1 ? { pixels: dec!, box, image: im, swapped } : null;
+        }
       }
     } else if (!png) model.vectorShapes++;
   };
@@ -1066,6 +1130,22 @@ async function extractPage(page: any, index: number, OPS: any, Util: any, opts: 
     }
   }
   model.spans = mergeLetterSpaced(model.spans);
+  // 分层压缩的扫描页（MRC：一张铺满页面的彩色底图，上面用 1 位图像蒙版按墨色画出文字层、签名层）：没有一层单独是这一页。
+  // 原来底图当整页图保留、蒙版各自合成成小图叠在上面，这一页既不算扫描页、不拆块，文字识别后整页图换成段落，叠在上面的
+  // 小图却留在原处，与标签分开、跑到下一页（Project Panther APA 的两张签署页，2026-12-03）。没有文字层时把蒙版合成进底图，
+  // 合成后的一页按扫描图处理（拆块、文字识别）
+  if (!scanned && colorPage && model.masks.length && !model.spans.some((sp) => sp.text.trim())) {
+    const layered = flattenLayers(colorPage.pixels, colorPage.box, model.masks);
+    if (layered) {
+      model.masks = model.masks.filter((m) => !layered.used.has(m));
+      colorPage.image.png = layered.png;
+      colorPage.image.pxW = layered.w;
+      colorPage.image.pxH = layered.h;
+      if (!colorPage.swapped) scanned = { gray: { data: layered.gray, w: layered.w, h: layered.h }, box: colorPage.box, image: colorPage.image };
+      else lone = { gray: { data: layered.gray, w: layered.w, h: layered.h }, image: colorPage.image };
+      model.layeredScan = true;
+    }
+  }
   // 页上只有一张扫描图、图框正好是页面框横竖互换（PDF 工具换了页面的宽高、没转图）：阅读器里这页只显示一部分，
   // 一边空着、另一边被裁掉（US20040163766A1 的第 2、6、9、11、12、16 页，2026-11-27）。这一页按扫描图的大小和方向取，
   // 图完整保留，也能像别的扫描页一样拆开

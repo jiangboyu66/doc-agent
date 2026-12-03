@@ -225,6 +225,20 @@ function labelLead(l: Line, minGap = 0): boolean {
   const t = l.spans[0].text.trim(), gap = l.spans[1].x0 - l.spans[0].x1;
   return (BULLET.test(t) || CLAUSE_LABEL.test(t)) && gap > minGap;
 }
+/**
+ * 行首连着的几个编号（"(d)⇥(i)⇥The Purchase Price …"：款号、项号叠在一行开头，各隔一个制表间距）各占一个文字片段：
+ * 有几个。只算第一个时，第二个编号后的制表间距被当成行内的大间距，首行之后的续行另起一段：“…the Net” 与
+ * “Working Capital as reflected …” 分开翻译，译成“增加额为净”（Project Panther APA 第 2.8(d)(i) 款，2026-12-03）
+ */
+function leadLabels(l: Line): number {
+  let k = 0;
+  while (k + 1 < l.spans.length) {
+    const t = l.spans[k].text.trim();
+    if (!(BULLET.test(t) || CLAUSE_LABEL.test(t))) break;
+    k++;
+  }
+  return k;
+}
 /** 行首是编号、后面隔着制表间距（不是普通的词间空格）：新的条款 / 列表项 */
 const labelHead = (l: Line): boolean => labelLead(l, 0.3 * l.size);
 const BULLET = /^(\[ ?\d(?: ?\d){0,3} ?\]|[•·▪■□◆◇○●◦‣⁃∙➢➤►▸☐☑☒\-–—*]|\(?\d{1,3}[.)、]|\(?[a-zA-Z][.)]|\([ivxIVX]+\)|[ivxIVX]+[.)]|[一二三四五六七八九十]+[、.．])$/;
@@ -921,9 +935,9 @@ function detectDefinitionList(page: PageModel, taken: Set<Span>, docGutterX?: nu
     for (const { ps } of split) for (const p of ps) if (p.x0 > X0 + lo * W && p.x0 < X0 + hi * W) starts.set(Math.round(p.x0), (starts.get(Math.round(p.x0)) ?? 0) + 1);
     return [...starts.entries()].sort((a, b) => b[1] - a[1]);
   };
-  let ranked = rankStarts(0.15, 0.6);
-  const index = !ranked.length || ranked[0][1] < 6;
-  if (index) ranked = rankStarts(0.6, 0.92);
+  const mid = rankStarts(0.15, 0.6);
+  const index = !mid.length || mid[0][1] < 6;
+  const ranked = index ? rankStarts(0.6, 0.92) : mid;
   if (!ranked.length || ranked[0][1] < 6) return [];
   // 一页上可能有两份清单，各有各的栏（2026-12-02 认购协议第 12 页：上半页是释义，词条 105 pt、释义 240 pt 起排；
   // 下半页是定义术语索引，术语 110 pt、条款号 329 pt 起排，后者的块起点多出三个）。只按最常见的右栏起点找，
@@ -936,11 +950,23 @@ function detectDefinitionList(page: PageModel, taken: Set<Span>, docGutterX?: nu
     if (count < 6 || tried.length >= 3) break;
     if (tried.some((x) => Math.abs(x - B) <= 2)) continue;
     tried.push(B);
-    out.push(...listAt(B));
+    out.push(...listAt(B, index, false));
+  }
+  // 出处栏在版心 60% 以外的术语索引，同页又有起点在 15%–60% 处的正文行（条款编号后的正文从 144 pt 起排）：原来只试后者，
+  // 出处栏从没被看过。索引最后七条在页首、下面接着第 1.3 款正文，七条的术语和条款号各连成一段，按行查不到出处（Project Panther
+  // APA 第 26 页，2026-12-03）。这时再试 60% 以外的起点，右栏九成以上是出处才算索引
+  if (!index) {
+    const far: number[] = [];
+    for (const [B, count] of rankStarts(0.6, 0.92)) {
+      if (count < 6 || far.length >= 3) break;
+      if (far.some((x) => Math.abs(x - B) <= 2)) continue;
+      far.push(B);
+      out.push(...listAt(B, true, true));
+    }
   }
   return out;
 
-  function listAt(B: number): TableDraft[] {
+  function listAt(B: number, index: boolean, needRefs: boolean): TableDraft[] {
     const atB = (x: number) => Math.abs(x - B) <= 2;
     // 右栏起点定下来之后重新切块（2026-11-30 认购协议释义表，两条释义被拆出表格、一句话断成两段翻译）：
     //   - 词条长、与释义只隔不到 1.5 个字宽（“Golden Apple Project” 止于 224 pt，释义 240 pt 起排）时两块连成了一块：
@@ -1037,6 +1063,8 @@ function detectDefinitionList(page: PageModel, taken: Set<Span>, docGutterX?: nu
       const refLike = right.filter((q) => REFERENCE.test(text(q))).length >= 0.9 * right.length;
       const isIndex = shortRefs && (index || refLike);
       if (index && !isIndex) continue;
+      // （索引的表头 “Location” 不是出处，七条的索引里它就占了一成以上）
+      if (needRefs && right.filter((q) => REFERENCE.test(text(q))).length < Math.max(4, 0.9 * (right.length - 1))) continue;
       if (!isIndex && leftW >= (colonCol ? 1 : 0.75) * rightW) continue;
       // 词条：左栏的段首。词条的续行正好在上一行下方一个行距处；新的词条更低（释义多行，或条目之间有段距），
       // 或者是紧接上一个词条的右引号另起的引号（条目之间没有段距时）。行距取这一段里相邻两行的最小间距。
@@ -1061,7 +1089,16 @@ function detectDefinitionList(page: PageModel, taken: Set<Span>, docGutterX?: nu
       if (aligned.length < 4 || aligned.length < 0.8 * ls.length) continue;
       // 表格从第一条开始：之前只在一栏的行留在正文
       const first = aligned[0].top;
-      const rows = run.filter((r) => r.l.top >= first - 1.5);
+      // 索引最后一条之后只在左栏的行：紧接着一行一行排下来的是这一条折行的术语（“Beijing NIT Kindergarten” 下面的
+      // “(PRC)”）；隔开一段的不是（索引之后的“Section 1.3.  Other Definitional …”标题行，原来被并进了最后一条
+      // “Union Contracts” 那一格，Project Panther APA 第 26 页，2026-12-03）
+      const lastTop = aligned[aligned.length - 1].top;
+      let end = run.length;
+      if (isIndex && lineH > 0) {
+        const at = run.findIndex((r) => Math.abs(r.l.top - lastTop) <= 1.5);
+        for (let k = at + 1; at >= 0 && k < run.length; k++) if (run[k].l.top - run[k - 1].l.top > 1.5 * lineH + 0.5) { end = k; break; }
+      }
+      const rows = run.slice(0, end).filter((r) => r.l.top >= first - 1.5);
       const spans = rows.flatMap((r) => r.l.spans);
       const x0 = Math.min(...spans.map((sp) => sp.x0)) - CELL_MARGIN, x1 = Math.max(...spans.map((sp) => sp.x1)) + CELL_MARGIN;
       const cx0 = colonCol ? Math.min(...colons.map((c) => c.x0)) : B, cx1 = colonCol ? Math.max(...colons.map((c) => c.x1)) : B;
@@ -1072,7 +1109,7 @@ function detectDefinitionList(page: PageModel, taken: Set<Span>, docGutterX?: nu
       const wraps = rows.length > aligned.length;
       const numbered = aligned.filter((p) => CLAUSE_LABEL.test(text(p))).length >= 0.5 * aligned.length;
       // 出处栏按内容认出的索引不看会不会被切开：一条一行的术语、条款号，写成段落时同样对不上
-      if (!sameCols && !cut && !(wraps && !numbered && cx0 > X0 + 0.25 * W) && !(isIndex && !index)) continue;
+      if (!sameCols && !cut && !(wraps && !numbered && cx0 > X0 + 0.25 * W) && !(isIndex && (!index || needRefs))) continue;
       found?.push({ A, B });
       const gx = (leftX1 + cx0) / 2;
       const y0 = Math.min(...spans.map((sp) => sp.top)) - 1, y1 = Math.max(...spans.map((sp) => sp.bottom)) + 1;
@@ -1219,7 +1256,7 @@ function contentsTab(runs: Run[], tabs: TabStop[], pos: number): string | null {
 /** 行内有制表间距（并排的标签、签字栏）；skipLabel：行首编号后的制表间距不算（悬挂缩进的条款） */
 function hasBigGap(l: Line, skipLabel = false): boolean {
   if (proseLines.has(l)) return false;
-  const from = skipLabel && labelLead(l) ? 2 : 1;
+  const from = skipLabel ? 1 + leadLabels(l) : 1;
   for (let i = from; i < l.spans.length; i++) if (l.spans[i].x0 - l.spans[i - 1].x1 > Math.max(1.2 * l.size, 12)) return true;
   return false;
 }
@@ -3183,7 +3220,12 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
   let headerDist: number | undefined, footerDist: number | undefined;
   if (flow) {
     const bt: number[] = [], bb: number[] = [], ht: number[] = [], fb: number[] = [], ft: number[] = [];
+    // 按原位置分块的扫描页（文字在文本框里、垫着整页扫描图）不参与正文的排版，不用它定版心：签署页底部的
+    // “[Signature Page …]”块算进页脚的高度，正文与页脚之间的余量没了，全文的下边距从 37 pt 变成 61 pt（Project Panther APA，
+    // 2026-12-03）。整份都是这样的页时照旧
+    const flowing = pre.some(({ pg }) => !pg.scan?.textBlocks);
     pre.forEach(({ pg, tables, figures }, i) => {
+      if (flowing && pg.scan?.textBlocks) return;
       const ls = pageLines[i];
       const pics = [...pg.images.filter((im) => !im.behind && im.y0 > pg.height * 0.1 && im.y1 < pg.height * 0.9), ...figures];
       const ys = [...ls.map((l) => l.top), ...tables.map((t) => t.y0), ...pics.map((f) => f.y0)];
@@ -4011,8 +4053,19 @@ function mergeSplitParagraphs(blocks: Block[], ctx: Ctx) {
   const indented = body.filter((p) => Math.abs(p.size - bodySize) < 0.3 && p.firstLine > 0.5 * p.size).length;
   const indentStyle = indented >= 3 && indented >= 0.25 * body.length;
 
+  // 段落里的制表符只在开头的编号之后（"(e)⇥All payments …"、"(d)⇥(i)⇥The Purchase Price …"：首行缩进、编号后跳到制表位起排）：
+  // 制表位只管首行的编号，续段接上来不受影响。原来带制表位的段落一律不与下一页的续段合并，跨页的条款在页首断成两段、
+  // 分开翻译："together with interest on such amount from" / "the Closing Date to …" 译文丢了“利息”（Project Panther APA
+  // 第 2.8(e)、2.11(c) 款，2026-12-03）
+  const labelTabsOnly = (a: Para) => {
+    if (a.runs.some((r) => r.br)) return false;
+    const parts = textOfPara(a).split("\t");
+    if (parts.length < 2) return false;
+    const heads = parts.slice(0, -1).map((t) => t.trim());
+    return heads.some(Boolean) && heads.every((t) => !t || BULLET.test(t) || CLAUSE_LABEL.test(t)) && /\S/.test(parts[parts.length - 1]);
+  };
   const canMerge = (a: Para, b: Para) => {
-    if (!a.lastFull || (a.tabs.length && !a.labelTab) || b.tabs.length || b.floats?.length) return false;
+    if (!a.lastFull || (a.tabs.length && !a.labelTab && !labelTabsOnly(a)) || b.tabs.length || b.floats?.length) return false;
     const at = textOfPara(a).trimEnd(), bt = textOfPara(b).trimStart();
     // 下一页页首只剩一行续行时，左右的空白可能恰好接近对称，被误判成居中：
     // 上一段在句子中间断开、这一行以句末标点收尾，仍是续行（居中的标题不以句号结尾）

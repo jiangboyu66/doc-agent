@@ -3300,6 +3300,70 @@ await test("关系图页（relation-chart.pdf，2026-12-01 会话 65f79577）：
   }
 });
 
+await test("美式条款的排法（split-labels.pdf，2026-12-03 Project Panther APA）：首行叠着款号、项号的条款与从左边距起排的续行是一段；只在编号后有制表符的条款与下一页页首的续行合并；起点在 15%–60% 处的正文行与术语索引同页时，条款号一栏（版心 80% 处）照样认成索引，七条一行一条，后面的标题不并进最后一条", async () => {
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const pdf = await fixture("split-labels.pdf");
+  const text = (x: string) => (x.match(/<w:t[^>]*>[^<]*<\/w:t>|<w:tab\/>/g) ?? []).map((t) => (t === "<w:tab/>" ? "\t" : t.replace(/<[^>]+>/g, ""))).join("");
+  for (const mode of ["flow", "exact"] as const) {
+    const { data, report } = await pdfToDocx(pdf, { mode, scanBlocks: mode === "flow" });
+    const xml = new ZipPackage(data).readText("word/document.xml");
+    const paras = (xml.replace(/<w:tbl>[\s\S]*?<\/w:tbl>/g, "").match(/<w:p[ >][\s\S]*?<\/w:p>/g) ?? []).map((p) => text(p).replace(/\s+/g, " "));
+    const d = paras.find((p) => p.includes("The Purchase Price shall be increased"));
+    assert(!!d && d.includes("by which the Net Working Capital as reflected"), `${mode}：(d)(i) 的首行与续行是一段：${d}`);
+    if (mode === "flow") {
+      const e = paras.find((p) => p.includes("All payments to be made"));
+      assert(!!e && e.includes("interest on such amount from the Closing Date") && e.includes("Interest Rate on the Closing Date."), `${mode}：(e) 与下一页页首的续行是一段：${e}`);
+    }
+    const rows = (xml.match(/<w:tbl>[\s\S]*?<\/w:tbl>/g) ?? []).flatMap((t) => t.match(/<w:tr[ >][\s\S]*?<\/w:tr>/g) ?? [])
+      .map((r) => (r.match(/<w:tc>[\s\S]*?<\/w:tc>/g) ?? []).map((c) => text(c).trim()));
+    eq(JSON.stringify(rows[rows.length - 1]), JSON.stringify(["Union Contracts", "Section 5.18(c)"]), `${mode}：索引的最后一行`);
+    eq(rows.filter((r) => /^Section \d/.test(r[1] ?? "")).length, 7, `${mode}：七条索引一条一行`);
+    assert(paras.some((p) => p.startsWith("Section 1.3.")), `${mode}：“Section 1.3.”标题在表格外`);
+    eq(report.columnPages, 0, `${mode}：没有页按双栏切开`);
+  }
+});
+
+await test("分层压缩的扫描签署页（layered-signature.pdf，2026-12-03 Project Panther APA 第 100、101 页）：JBIG2 文字蒙版按位图合成、不涂成黑块；蒙版合成进彩色底图，这一页按扫描页拆块；只有两三行字的签署页也是文字页", async () => {
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
+  const { inflateSync } = zlibSync;
+  const pdf = await fixture("layered-signature.pdf");
+  // 页面模型：蒙版都合成进了底图，这一页有扫描层
+  const pages = await extractPdf(pdf, { scanBlocks: true });
+  assert(pages[1].masks.every((m) => m.vector || m.bits), "读得出位图的蒙版都带着位图（JBIG2 的 Uint8ClampedArray 也算）");
+  assert(pages[1].layeredScan === true && !!pages[1].scan && pages[1].masks.length === 0, "第 2 页的四张蒙版合成进底图，按扫描页处理");
+  // 每张图里近黑的不透明像素的比例（引擎写的 PNG：8 位灰度 / RGB / RGBA，每行滤波方式 0；1 位灰度按 decodeGrayPng）
+  const dark = (png: Buffer) => {
+    const w = png.readUInt32BE(16), h = png.readUInt32BE(20), depth = png[24], type = png[25];
+    if (depth === 1) { const g = decodeGrayPng(png); return g.data.filter((v) => v < 60).length / g.data.length; }
+    const ch = type === 6 ? 4 : type === 2 ? 3 : 1;
+    const parts: Buffer[] = [];
+    for (let at = 8; at < png.length;) {
+      const len = png.readUInt32BE(at);
+      if (png.toString("ascii", at + 4, at + 8) === "IDAT") parts.push(png.subarray(at + 8, at + 8 + len));
+      at += 12 + len;
+    }
+    const raw = inflateSync(Buffer.concat(parts));
+    let n = 0;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const k = y * (w * ch + 1) + 1 + x * ch;
+      const lum = ch === 1 ? raw[k] : Math.max(raw[k], raw[k + 1], raw[k + 2]);
+      if (lum < 60 && (ch !== 4 || raw[k + 3] > 200)) n++;
+    }
+    return n / (w * h);
+  };
+  for (const mode of ["flow", "exact"] as const) {
+    const { data, report } = await pdfToDocx(pdf, { mode, scanBlocks: mode === "flow" });
+    const zip = new ZipPackage(data);
+    const media = zip.names().filter((n) => n.startsWith("word/media/") && n.endsWith(".png"));
+    assert(media.length > 0, `${mode}：有图`);
+    for (const n of media) assert(dark(zip.read(n)) < 0.5, `${mode}：${n} 不是黑块（近黑像素 ${dark(zip.read(n)).toFixed(2)}）`);
+    assert(report.scanPages?.unread.includes(2) && !report.scanPages?.picture.includes(2) && !report.scanPages?.unknown?.includes(2), `${mode}：第 2 页是没读出来的文字页：${JSON.stringify(report.scanPages)}`);
+    if (mode === "flow") assert(report.scanPages?.blocks?.includes(2), `${mode}：第 2 页按原位置分块`);
+    assert(/Specific Performance/.test(zip.readText("word/document.xml")), `${mode}：第 1 页照常是正文`);
+  }
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);
 if (failed.length) {
