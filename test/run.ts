@@ -3709,6 +3709,39 @@ await test("逐行填写的扫描表单（scan-line-form.pdf，2026-12-04 会话
   assert(!blocks.some((b) => b.y0 < 637 && b.y1 > 655 && b.x0 < 310 && b.x1 > 305), `"Date"与手写的"Jan. 1,"不并：${show(blocks.filter((b) => b.y1 > 630))}`);
 });
 
+await test("扫描表单的第 34 行、签名栏（scan-line-form-2.pdf，2026-12-04 会话 b5230d7c 1988 年 1040 表第 2 页）：大括号左边三行标签一块，括号右边两条\"●\"各是一块，\"line 26).\"碰着下一行勾选框的\")\"在第二条的块里；勾选框撑高的一行字号不比别的说明行大；声明一块两行，下面的\"Date\"\"Your occupation\"各是一块；碰着竖线的手写笔画留在底图上", async () => {
+  const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
+  const pages = await extractPdf(await fixture("scan-line-form-2.pdf"), { scanBlocks: true });
+  const t = pages[0].scan?.textBlocks;
+  assert(t, "表单页拆块");
+  const blocks = t!.blocks;
+  const show = (bs: typeof blocks) => JSON.stringify(bs.map((b) => [b.x0, b.y0, b.x1, b.y1, b.lines, b.size].map((v) => Math.round(v * 10) / 10)));
+  // 生成脚本：第 34 行基线 116、125、134；大括号 158–162；第二条的")"从 408.2 起，碰着的框从 409.9 起、126.5–136.5
+  const label = blocks.filter((b) => b.x0 > 105 && b.x0 < 112 && b.y0 < 116 && b.y1 > 132);
+  assert(label.length === 1 && label[0].lines === 3 && label[0].x1 < 158, `括号左边"Enter the / larger / of:"一块三行：${show(label)}`);
+  assert(!blocks.some((b) => b.x0 < 156 && b.x1 > 164 && b.y0 < 132 && b.y1 > 112), `没有块跨过大括号：${show(blocks.filter((b) => b.x0 < 156 && b.x1 > 164 && b.y0 < 140 && b.y1 > 105))}`);
+  const first = blocks.filter((b) => b.x0 > 166 && b.x0 < 172 && b.y0 < 113 && b.y1 > 113);
+  const second = blocks.filter((b) => b.x0 > 166 && b.x0 < 172 && b.y0 < 122 && b.y1 > 122);
+  assert(first.length === 1 && second.length === 1 && first[0] !== second[0] && first[0].lines === 1 && second[0].lines === 1, `两条"●"各是一块：${show([...first, ...second])}`);
+  assert(second[0].x1 > 410.5, `"line 26)."的")"在第二条的块里：${show(second)}`);
+  assert(!blocks.some((b) => b.x0 > 395 && b.x0 < 411 && b.y0 < 122 && b.y1 > 134), `")"与框不单成一块：${show(blocks.filter((b) => b.x0 > 395 && b.x0 < 411 && b.y1 > 110 && b.y0 < 140))}`);
+  // "Check ▶ ☐ … Penalty: $"（基线 236）：框撑高了这一行，字号不比别的说明行大
+  const check = blocks.find((b) => b.x0 > 105 && b.x0 < 112 && b.y0 < 233 && b.y1 > 233);
+  const rows = blocks.filter((b) => b.x0 > 105 && b.x0 < 112 && b.lines === 1 && b.y0 > 140 && b.y1 < 228);
+  assert(check && rows.length >= 5 && check.size <= Math.max(...rows.map((b) => b.size)), `"Check"一行的字号 ${check?.size}，别的说明行 ${rows.map((b) => b.size).join("/")}`);
+  // 声明两行（基线 266、273.5），下面"Date"（正中）、"Your occupation"（390 起，基线 284）
+  const decl = blocks.filter((b) => b.x0 < 90 && b.y0 < 263 && b.y1 > 262);
+  assert(decl.length === 1 && decl[0].lines === 2 && decl[0].y1 < 278, `声明一块两行，不带下面的标签：${show(decl)}`);
+  assert(blocks.some((b) => b.x0 > 310 && b.x1 < 345 && b.y0 > 276 && b.y1 < 287), `"Date"自成一块：${show(blocks.filter((b) => b.y0 > 270 && b.y1 < 290))}`);
+  assert(blocks.some((b) => b.x0 > 386 && b.x0 < 392 && b.y0 > 276 && b.y1 < 287), `"Your occupation"自成一块：${show(blocks.filter((b) => b.y0 > 270 && b.y1 < 290))}`);
+  // 手写的一笔：从"Spouse's occupation"一行（基线 318）伸下来，碰着左边的竖线，不当成"表格线带着的字母"抹掉
+  const g = decodeGrayPng(Buffer.from(t!.background));
+  const sx = g.w / pages[0].width, sy = g.h / pages[0].height;
+  let n = 0;
+  for (let y = Math.round(315.6 * sy); y < Math.round(323 * sy); y++) for (let x = Math.round(385.3 * sx); x < Math.round(388.8 * sx); x++) if (g.data[y * g.w + x] < 128) n++;
+  assert(n > 20, `碰着竖线的手写笔画留在底图上：${n} 个像素`);
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);
 if (failed.length) {

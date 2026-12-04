@@ -837,6 +837,143 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
     kept.push(...extra);
     components = comps.length;
   }
+  // 碰着字的方框（勾选框）：上一行的字母、括号伸下来碰着框角（第 34 行"line 26)."的")"顶着下一行"check here ▶ ☐"的框，
+  // 2026-12-04 会话 b5230d7c），"6)"和框是一个连通块，比字高出一截，按"手写的大字"自成一块："line 2"留在说明里，"6)."与框
+  // 另成一块，译文拆成"见附表A第2"和"6行）"两处，后一处竖着堆在格里。表单页上把这样的连通块拆开：块里找出一个方框，框里的
+  // 格子仍是框，框外的格子按连通重新编号，各自是字。方框：上下两道一样宽的横边、左右两道竖边、四个角是直角、框里空着（可以有
+  // 打的勾），大小与本页单独的勾选框相同（三个以上，宽高各在中位数的八成到一倍二五之间）：手写的 0、8 的圈，粗体方正的 o
+  // 都不是
+  if (formPage) {
+    const extra: typeof kept = [];
+    const minLen = Math.max(3, Math.ceil((0.7 * hLetter) / ux)), maxLen = Math.floor((2.5 * hLetter) / ux);
+    const tol = Math.max(2, Math.round((0.25 * hLetter) / ux)), side = Math.max(1, Math.round((0.3 * hLetter) / ux));
+    type Rect = { r0: number; r1: number; c0: number; c1: number; ink: number };
+    // 方框：上下两道一样宽的横边、左右两道竖边，四个角是直角；框里（去掉四边的粗细）占框的一半以上，ink 是框里墨迹的占比
+    const rectIn = (it: { id: number }, cp: { c0: number; r0: number; c1: number; r1: number }): Rect | undefined => {
+      const cw = cp.c1 - cp.c0 + 1, ch = cp.r1 - cp.r0 + 1;
+      const on = (r: number, c: number) => r >= 0 && r < ch && c >= 0 && c < cw && label[(r + cp.r0) * gw + c + cp.c0] === it.id;
+      const runs: Array<{ r: number; a: number; b: number }> = [];
+      for (let r = 0; r < ch; r++) {
+        for (let c = 0; c < cw;) {
+          if (!on(r, c)) { c++; continue; }
+          let e = c;
+          while (e < cw && on(r, e)) e++;
+          if (e - c >= minLen && e - c <= maxLen) runs.push({ r, a: c, b: e - 1 });
+          c = e;
+        }
+      }
+      const corner = (r: number, c: number) => {
+        for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) if (on(r + dr, c + dc)) return true;
+        return false;
+      };
+      let rect: Rect | undefined;
+      for (const top of runs) {
+        for (const bot of runs) {
+          const tall = (bot.r - top.r) * uy;
+          if (bot.r <= top.r || tall < 0.9 * hLetter || tall > 2.2 * hLetter) continue;
+          if (Math.abs(top.a - bot.a) > tol || Math.abs(top.b - bot.b) > tol) continue;
+          const c0 = Math.min(top.a, bot.a), c1 = Math.max(top.b, bot.b), wide = (c1 - c0 + 1) * ux;
+          if (tall < 0.6 * wide || tall > 1.6 * wide) continue;
+          if (rect && (c1 - c0) * (bot.r - top.r) <= (rect.c1 - rect.c0) * (rect.r1 - rect.r0)) continue;
+          if (!(corner(top.r, c0) && corner(top.r, c1) && corner(bot.r, c0) && corner(bot.r, c1))) continue;
+          const rows = bot.r - top.r + 1, cols = c1 - c0 + 1;
+          const rowFull = (r: number) => { let n = 0; for (let c = c0; c <= c1; c++) if (on(r, c)) n++; return n >= 0.8 * cols; };
+          const colFull = (c: number) => { let n = 0; for (let r = top.r; r <= bot.r; r++) if (on(r, c)) n++; return n >= 0.8 * rows; };
+          let t0 = 0, t1 = 0, l0 = 0, l1 = 0;
+          while (t0 < rows && rowFull(top.r + t0)) t0++;
+          while (t1 < rows && rowFull(bot.r - t1)) t1++;
+          while (l0 < cols && colFull(c0 + l0)) l0++;
+          while (l1 < cols && colFull(c1 - l1)) l1++;
+          if (!t0 || !t1 || !l0 || !l1) continue;
+          const ir = rows - t0 - t1, ic = cols - l0 - l1;
+          if (ir <= 0 || ic <= 0 || ir * ic < 0.45 * rows * cols) continue;
+          let inner = 0;
+          for (let r = top.r + t0; r <= bot.r - t1; r++) for (let c = c0 + l0; c <= c1 - l1; c++) if (on(r, c)) inner++;
+          rect = { r0: top.r, r1: bot.r, c0, c1, ink: inner / (ir * ic) };
+        }
+      }
+      if (!rect) return undefined;
+      // 框边的外沿：横段没量到的边（框角圆了一点、边粗了一两格）也是框，外接到半数以上的行、列都有墨迹为止
+      const R = rect;
+      const colShare = (c: number) => { let n = 0; for (let r = R.r0; r <= R.r1; r++) if (on(r, c)) n++; return n / (R.r1 - R.r0 + 1); };
+      const rowShare = (r: number) => { let n = 0; for (let c = R.c0; c <= R.c1; c++) if (on(r, c)) n++; return n / (R.c1 - R.c0 + 1); };
+      while (R.c0 > 0 && colShare(R.c0 - 1) >= 0.5) R.c0--;
+      while (R.c1 < cw - 1 && colShare(R.c1 + 1) >= 0.5) R.c1++;
+      while (R.r0 > 0 && rowShare(R.r0 - 1) >= 0.5) R.r0--;
+      while (R.r1 < ch - 1 && rowShare(R.r1 + 1) >= 0.5) R.r1++;
+      return R;
+    };
+    // 本页单独的空勾选框：整个连通块就是一个方框，框里空着
+    const sizes: Array<{ w: number; h: number }> = [];
+    for (const it of kept) {
+      const ht = it.y1 - it.y0, wd = it.x1 - it.x0;
+      if (ht < 0.9 * hLetter || ht > 2.4 * hLetter || wd < 0.6 * hLetter || wd > 2.6 * hLetter) continue;
+      const cp = comps[it.id - 1];
+      const R = cp && rectIn(it, cp);
+      if (!R || R.ink > 0.1 || R.r0 > 1 || R.c0 > 1 || R.r1 < cp.r1 - cp.r0 - 1 || R.c1 < cp.c1 - cp.c0 - 1) continue;
+      sizes.push({ w: (R.c1 - R.c0 + 1) * ux, h: (R.r1 - R.r0 + 1) * uy });
+    }
+    const boxW = median(sizes.map((v) => v.w)), boxH = median(sizes.map((v) => v.h));
+    for (const it of sizes.length >= 3 ? kept : []) {
+      const ht = it.y1 - it.y0, wd = it.x1 - it.x0;
+      // 连着字的框比框高出一截（框加上碰着它的一个字，不过两个半框高、四个框宽）
+      if ((ht < 1.15 * boxH && wd < 1.3 * boxW) || ht > 2.5 * boxH || wd < 0.8 * boxW || wd > 4 * boxW) continue;
+      const cp = comps[it.id - 1];
+      if (!cp) continue;
+      const rect = rectIn(it, cp);
+      if (!rect || rect.ink > 0.5) continue;
+      const rw = (rect.c1 - rect.c0 + 1) * ux, rh = (rect.r1 - rect.r0 + 1) * uy;
+      if (rw < 0.8 * boxW || rw > 1.25 * boxW || rh < 0.8 * boxH || rh > 1.25 * boxH) continue;
+      const cw = cp.c1 - cp.c0 + 1, ch = cp.r1 - cp.r0 + 1;
+      const on = (r: number, c: number) => label[(r + cp.r0) * gw + c + cp.c0] === it.id;
+      const inBox = (r: number, c: number) => r >= rect.r0 - 1 && r <= rect.r1 + 1 && c >= rect.c0 - 1 && c <= rect.c1 + 1;
+      // 框外要有像样的一笔（半个字高以上），又不比框高（印刷的括号、字母比勾选框矮；手写的大字连着的方正一笔不拆）
+      let o0 = ch, o1 = -1, q0 = cw, q1 = -1;
+      for (let r = 0; r < ch; r++) for (let c = 0; c < cw; c++) if (on(r, c) && !inBox(r, c)) { o0 = Math.min(o0, r); o1 = Math.max(o1, r); q0 = Math.min(q0, c); q1 = Math.max(q1, c); }
+      if (o1 < 0 || ((o1 - o0 + 1) * uy < 0.5 * hMed && (q1 - q0 + 1) * ux < 0.5 * hMed) || (o1 - o0 + 1) * uy > 1.1 * rh) continue;
+      const seen = new Uint8Array(cw * ch), stack: number[] = [];
+      let boxCells = 0;
+      for (let r = 0; r < ch; r++) for (let c = 0; c < cw; c++) if (on(r, c) && inBox(r, c)) boxCells++;
+      for (let r = 0; r < ch; r++) for (let c = 0; c < cw; c++) {
+        const k0 = r * cw + c;
+        if (seen[k0] || !on(r, c) || inBox(r, c)) continue;
+        const id = comps.length + 1, cells: number[] = [];
+        if (id > 65535) break;
+        seen[k0] = 1; stack.push(k0);
+        while (stack.length) {
+          const k = stack.pop()!, rr = (k / cw) | 0, cc = k - rr * cw;
+          cells.push(k);
+          for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) {
+            const r2 = rr + dr, c2 = cc + dc;
+            if (r2 < 0 || r2 >= ch || c2 < 0 || c2 >= cw) continue;
+            const k2 = r2 * cw + c2;
+            if (seen[k2] || !on(r2, c2) || inBox(r2, c2)) continue;
+            seen[k2] = 1; stack.push(k2);
+          }
+        }
+        // 框边外挂着的一两格（扫描的毛刺）仍归框
+        if (cells.length < 3) { boxCells += cells.length; continue; }
+        const nc = { c0: gw, r0: gh, c1: -1, r1: -1, n: 0 };
+        for (const k of cells) {
+          const rr = (k / cw) | 0, cc = k - rr * cw, R = rr + cp.r0, C = cc + cp.c0;
+          label[R * gw + C] = id;
+          nc.n++; nc.c0 = Math.min(nc.c0, C); nc.c1 = Math.max(nc.c1, C); nc.r0 = Math.min(nc.r0, R); nc.r1 = Math.max(nc.r1, R);
+        }
+        comps.push(nc);
+        const b = { x0: box.x0 + nc.c0 * ux, y0: box.y0 + nc.r0 * uy, x1: box.x0 + (nc.c1 + 1) * ux, y1: box.y0 + (nc.r1 + 1) * uy };
+        extra.push({ ...b, kind: b.x1 - b.x0 > 30 || b.y1 - b.y0 > 30 ? "graphic" : "glyph", n: nc.n, id });
+      }
+      // 剩下的是框：外接框缩到框的格子
+      let c0 = gw, c1 = -1, r0 = gh, r1 = -1;
+      for (let r = 0; r < ch; r++) for (let c = 0; c < cw; c++) if (on(r, c)) { c0 = Math.min(c0, c + cp.c0); c1 = Math.max(c1, c + cp.c0); r0 = Math.min(r0, r + cp.r0); r1 = Math.max(r1, r + cp.r0); }
+      if (c1 < 0) continue;
+      cp.c0 = c0; cp.c1 = c1; cp.r0 = r0; cp.r1 = r1; cp.n = boxCells;
+      it.x0 = box.x0 + c0 * ux; it.x1 = box.x0 + (c1 + 1) * ux; it.y0 = box.y0 + r0 * uy; it.y1 = box.y0 + (r1 + 1) * uy; it.n = boxCells;
+      it.kind = it.x1 - it.x0 > 30 || it.y1 - it.y0 > 30 ? "graphic" : "glyph";
+    }
+    kept.push(...extra);
+    components = comps.length;
+  }
   // 粘连成一片的一行字（全大写的小标题 SUMMARY OF THE INVENTION 字母挨着，连成一个 135 pt 宽的连通块）也是字：
   // 矮（不到 1.8 个字高）、扁（宽是高的两倍以上）、墨迹稀（实心的横条不算）。附图里的扁零件（极板、栅网）在附图的范围里，不受影响
   const cell = (it: Box) => Math.max(1, ((it.x1 - it.x0) * (it.y1 - it.y0)) / (bw / (w / f)) / (bh / (h / f)));
@@ -1122,6 +1259,16 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
     }
     if (best) channels.push(best);
   }
+  // 表单页上括住几行的大括号（第 34 行"Enter the / larger / of:"右边的"{"，括着两条"●"）：括号左右两边各是一项，同一行隔着它的
+  // 行段不并。"Enter the"与"● Your standard deduction … OR"并成一行，三行说明又并成一块，译文成了"填入以下两项中的较大者：{ • …"
+  // 一段，与右边两条对不上（2026-12-04 会话 b5230d7c）。认法：比两个半字高还高、高是宽的三倍以上、不宽于一个半字高的一笔
+  const braces = formPage ? kept.filter((it) => it.y1 - it.y0 >= 2.5 * hMed && it.y1 - it.y0 <= 8 * hMed &&
+    it.y1 - it.y0 >= 3 * (it.x1 - it.x0) && it.x1 - it.x0 <= 1.5 * hMed) : [];
+  const braceBetween = (a: Box, b: Box) => {
+    const [l, r] = a.x0 <= b.x0 ? [a, b] : [b, a];
+    return braces.some((q) => q.x0 >= l.x1 - 0.3 * hMed && q.x1 <= r.x0 + 0.3 * hMed &&
+      Math.min(q.y1, l.y1) - Math.max(q.y0, l.y0) > 0 && Math.min(q.y1, r.y1) - Math.max(q.y0, r.y0) > 0);
+  };
   const acrossChannel = (a: Box, b: Box) => {
     const [l, r] = a.x0 <= b.x0 ? [a, b] : [b, a];
     return channels.some((c) => l.x0 < c.x0 && l.x1 <= c.x1 - 0.5 && r.x0 >= c.x0 + 0.5 && r.x1 > c.x1);
@@ -1201,7 +1348,7 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
         if (vOverlap(a, b) < 0.5 * Math.min(a.y1 - a.y0, b.y1 - b.y0)) continue;
         const sa = sideOf(a), sb = sideOf(b);
         if (sa !== sb && !(gutter && sa === "X" && sb === "X")) continue;
-        if (ruleBetween(a, b) || (formPage && (acrossChannel(a, b) || unlike(typical(a), typical(b))))) continue;
+        if (ruleBetween(a, b) || (formPage && (acrossChannel(a, b) || braceBetween(a, b) || unlike(typical(a), typical(b))))) continue;
         a.items.push(...b.items);
         a.x0 = Math.min(a.x0, b.x0); a.x1 = Math.max(a.x1, b.x1);
         a.y0 = Math.min(a.y0, b.y0); a.y1 = Math.max(a.y1, b.y1);
@@ -1457,6 +1604,16 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
     return atMargin(p) && own[0] !== p && own.filter(atMargin).length >= 0.5 * own.length &&
       l.x0 - p.x0 >= 1.5 * hMed && l.x0 - p.x0 <= 8 * hMed;
   };
+  // 行首的项目符号"●"：实心、近于方形、比字矮（半个到一个字高）、在字的半腰，后面隔着一个空格
+  const bulletFirst = (l: Ln) => {
+    const its = [...l.items].sort((a, b) => a.x0 - b.x0);
+    if (its.length < 3) return false;
+    const g = its[0], wd = g.x1 - g.x0, ht = g.y1 - g.y0;
+    if (ht < 0.45 * hLetter || ht > hLetter || wd < 0.45 * hLetter || wd > hLetter || Math.abs(wd - ht) > 0.3 * Math.max(wd, ht)) return false;
+    if (g.n / cell(g) < 0.6 || its[1].x0 - g.x1 < 0.3 * hMed) return false;
+    const base = centre(l), mid = (g.y0 + g.y1) / 2;
+    return mid >= base - 0.8 * hLetter && mid <= base - 0.15 * hLetter;
+  };
   for (const l of [...lines].sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0)) {
     let best: Bk | undefined, bestOv = 0;
     for (const b of blocks) {
@@ -1473,9 +1630,16 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
         continue;
       }
       if (d < 0.5 * pagePitch || d > 1.3 * pagePitch) continue;
+      // 表单页：大括号两边的行不并成一块（见 braces）；以"●"起头的一行是另一条（第 34 行括号里的两条）
+      if (formPage && (braceBetween(p, l) || bulletFirst(l))) continue;
       if (paragraphEnds(b, p, l)) continue;
       // 表单页：接着引导点的一行、有自己行号的一行各是一项，不与上一行并成一段
       if (formPage && (p.leader || l.labelled || p.rowLabel || l.rowLabel || p.afterLeader || l.afterLeader || unlike(typical(p), typical(l)))) continue;
+      // 表单页：比块的左端靠右一大截（六个字高以上、块宽的四分之一以上）起头、又不居中的短行，是另一栏的标签，不是这一段的续行
+      // （签名栏上方的"Your occupation"并进了上面两行声明，译文末尾多出"日期 您的职业"，2026-12-04 会话 b5230d7c）
+      // 碰巧在块的正中下方的短词（"Date"）也是：居中的续行至少有块宽的四分之一
+      if (formPage && l.x0 - b.x0 > Math.max(6 * hMed, 0.25 * (b.x1 - b.x0)) &&
+        (Math.abs(l.x0 + l.x1 - b.x0 - b.x1) > 4 * hMed || l.x1 - l.x0 < 0.25 * (b.x1 - b.x0))) continue;
       const ov = Math.min(l.x1, p.x1) - Math.max(l.x0, p.x0);
       if (indentedFirst(b, p, l) && !ruleUnder(p, l)) {
         if (ov + p.x1 > bestOv) { best = b; bestOv = ov + p.x1; }
@@ -1526,7 +1690,8 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
     const b = blocks[i];
     if (b.lines.reduce((n, l) => n + l.items.length, 0) > 3 || b.y1 - b.y0 >= 0.8 * usualLine) continue;
     const cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2, m = 0.6 * hMed;
-    const host = blocks.find((o) => o !== b && cx >= o.x0 - m && cx <= o.x1 + m && cy >= o.y0 - m && cy <= o.y1 + m && o.lines.reduce((n, l) => n + l.items.length, 0) > 3 &&
+    // 表单页上在块的末行下面的不并（签名栏上方的"Date"并进了上面的声明）
+    const host = blocks.find((o) => o !== b && cx >= o.x0 - m && cx <= o.x1 + m && cy >= o.y0 - m && cy <= o.y1 + (formPage ? 0 : m) && o.lines.reduce((n, l) => n + l.items.length, 0) > 3 &&
       !(formPage && unlike(blockTypical(o), blockTypical(b))));
     if (!host) continue;
     host.lines.push(...b.lines);
@@ -1836,10 +2001,23 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
     }
     return out;
   })();
+  // 表单页上一行说明的字号不超过本页说明的字号（五个字形以上、字高不比本页一般的字高出两成五的单行块，字号的中位数）：字号按
+  // 基线以上的高度推，行里的勾选框、"$"、括号比字高，"Check ▶ ☐ if Form 2210 … Penalty: $"一行推成 16.5 pt（其他行 10.5–12.5），
+  // Alta Lex 排字时最小只缩到它的一半出头，译文放不下一行，折成两行压过下面的横线（2026-12-04 会话 b5230d7c，"罚款"越行）
+  const sizeOf = (b: Bk) => { const pitch = pitchOf(b); return Math.max(5, Math.min(40, half(Math.min(heightOf(b) / 0.7, pitch > 0 ? pitch : Infinity)))); };
+  // （印刷的字：不算碎墨迹的字高中位数不过本页字高的一倍半，最高的一个（勾选框、括号）不过两个字高；手写的块不动）
+  const plainText = (b: Bk) => {
+    const hs = b.lines.flatMap((l) => l.items.map((it) => it.y1 - it.y0)).filter((v) => v >= 0.5 * hMed);
+    return hs.length > 0 && median(hs) <= 1.5 * hMed && Math.max(...hs) <= 2 * hLetter;
+  };
+  // 分节标题一栏（左边的"Payments""Credits"）不算，也不动
+  const rowText = (b: Bk) => plainText(b) && !channels.some((c) => b.x1 <= c.x1 + 0.5);
+  const formSize = formPage ? median(ordered.filter((b) => realLines(b) === 1 && rowText(b) && b.lines.reduce((n, l) => n + l.items.length, 0) >= 5).map(sizeOf)) : 0;
   const stems: number[] = [], glyphCount: number[] = [];
   for (const [k, b] of ordered.entries()) {
     const pitch = pitchOf(b);
-    const size = Math.max(5, Math.min(40, half(Math.min(heightOf(b) / 0.7, pitch > 0 ? pitch : Infinity))));
+    const own = sizeOf(b);
+    const size = formSize > 0 && rowText(b) ? Math.min(own, formSize) : own;
     // 两端对齐：除末行外，大多数行的右端齐在栏的右边上（取行右端的上四分位数，行尾挂出去的连字符、引号不算）
     const body = b.lines.filter((l) => l.items.length >= 5).sort((x, y) => centre(x) - centre(y));
     const edge = body.length ? [...body.map((l) => l.x1)].sort((x, y) => x - y)[Math.floor(0.75 * (body.length - 1))] : b.x1;
@@ -1915,7 +2093,8 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
   // （2026-12-03 股东协议附表 1：“Shareholding Percentage”的译文“持股比例”下面露出一个“g”）。在各块的行里（上下各多半个字高）
   // 找这样的墨迹：去掉横竖都很长的线条像素后，剩下的一小团（不过 1.3 个字高）挨着线条、从行里伸出来，就是字母，一并抹掉
   // 一块里同一基线上的几段合成一行（字母碰到表格线时，线两边的字分成了两段：“Percenta｜e”）
-  const letterRows = ordered.flatMap((b) => {
+  // 表单页上手写的块不找：手写的字碰着填写线，不是表格线带着的字母
+  const letterRows = ordered.filter((b) => !formPage || plainText(b)).flatMap((b) => {
     const bands: Ln[] = [];
     for (const l of [...b.lines].sort((a, c) => a.x0 - c.x0)) {
       const o = bands.find((q) => Math.min(q.y1, l.y1) - Math.max(q.y0, l.y0) >= 0.5 * Math.min(q.y1 - q.y0, l.y1 - l.y0));
@@ -1997,6 +2176,9 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
           }
         }
         if (big || by0 > lineBottom || blob.length < 4) continue;
+        // 表单页：整团落在这一行上下各半个字高以内才是这一行的字母。手写的字（配偶职业"insurance"的 i、a）从行下伸上来碰着
+        // 标签"Spouse's occupation"一行的范围，又碰着下面的填写线，当成字母抹掉，手写缺了笔画（2026-12-04 会话 b5230d7c）
+        if (formPage && (by0 < r0 || by1 > r1)) continue;
         // 线条的一段，不是字母（1.4.6）：
         //   - 接着两条线（两条横线、两条竖线，或一横一竖）：判断框的斜边（从框的上沿到接箭头线的尖角）、圆角框的弧
         //     （上沿到下沿）；
