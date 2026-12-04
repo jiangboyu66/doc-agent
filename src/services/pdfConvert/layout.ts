@@ -709,9 +709,10 @@ interface ScanPlan {
   /** images 里每页都一样、留给页眉页脚的块 */
   header: Set<ImageBox>;
   /**
-   * images 里页顶窄条（公开号、条码）的块：只有一两页有、不是每页重复的页眉，留在这一页。落在正文区域里时（其他页的正文排得
-   * 比它高），这一页从新的一页开始：可编辑排版不保留原文的分页，上一页排满（没有提前换页）时这一页的内容接着排，页顶的窄条
-   * 就跑到了上一页正文的末尾（WO2017038541A1 节选第 2 页的"WO 2017/038541 A1"和条码排在了第 1 页的底部，2026-11-27）
+   * images 里页顶窄条（公开号、条码）的块：只有一两页有、不是每页重复的页眉，留在这一页的正文里（落在页眉区域里也一样：
+   * 页眉按多数页取一套，写进去时这一页多半用不上，2026-12-04）。这一页从新的一页开始：可编辑排版不保留原文的分页，上一页
+   * 排满（没有提前换页）时这一页的内容接着排，页顶的窄条就跑到了上一页正文的末尾（WO2017038541A1 节选第 2 页的
+   * "WO 2017/038541 A1"和条码排在了第 1 页的底部，2026-11-27）
    */
   topStrip?: Set<ImageBox>;
 }
@@ -739,6 +740,10 @@ function planScanPages(pages: PageModel[]): Map<PageModel, ScanPlan> {
   // 按位置分组：每页一模一样的（公开号、申请号）保留，写进 Word 页眉页脚；每页都不一样的窄条是页码
   const keep = new Set<ScanPiece>();
   const numbers = new Map<ScanPiece, string>();
+  // 在三页以上同一位置出现的块（重复的页眉页脚，内容相同或是页码）。不在其中的（只有一两页有：扉页续页顶上的
+  // "WO 2017/038541 A1"和条码）不是页眉页脚，留在这一页（2026-12-04 会话 631b913a，WO2017038541A1 100 页版：说明书每页
+  // 都有页眉，第 2 页这一条被当成没保留的页眉块删掉，译文第 2 页没有页眉）
+  const recurring = new Set<ScanPiece>();
   if (strips.size >= 3) {
     const groups = new Map<string, Array<{ pg: PageModel; p: ScanPiece }>>();
     for (const [pg, set] of strips) for (const p of set) {
@@ -748,6 +753,7 @@ function planScanPages(pages: PageModel[]): Map<PageModel, ScanPlan> {
     }
     for (const list of groups.values()) {
       if (list.length < 3) continue;
+      for (const { p } of list) recurring.add(p);
       const counts = new Map<string, number>();
       const sig = (p: ScanPiece) => p.png.toString("base64");
       for (const { p } of list) counts.set(sig(p), (counts.get(sig(p)) ?? 0) + 1);
@@ -769,13 +775,13 @@ function planScanPages(pages: PageModel[]): Map<PageModel, ScanPlan> {
       plans.set(pg, { form: true, images: [], furniture: 0, header: new Set() });
       continue;
     }
-    const drop = strips.size >= 3 ? strips.get(pg) : undefined;
+    const drop = strips.size >= 3 ? new Set([...(strips.get(pg) ?? [])].filter((p) => recurring.has(p))) : undefined;
     const header = new Set<ImageBox>(), top = new Set<ImageBox>();
     const images: ImageBox[] = sc.pieces.filter((p) => !drop?.has(p) || keep.has(p)).map((p) => {
       const im: ImageBox = { x0: p.x0, y0: p.y0, x1: p.x1, y1: p.y1, png: p.png, pxW: p.pxW, pxH: p.pxH, scan: p.kind, ...(p.line ? { line: p.line } : {}) };
       if (keep.has(p)) header.add(im);
       // 页顶的窄条留在了这一页（不足三页有，不进页眉）
-      else if (!drop && strips.get(pg)?.has(p) && (p.y0 + p.y1) / 2 < pg.height / 2) top.add(im);
+      else if (!drop?.has(p) && strips.get(pg)?.has(p) && (p.y0 + p.y1) / 2 < pg.height / 2) top.add(im);
       return im;
     });
     const num = [...(drop ?? [])].find((p) => numbers.has(p));
@@ -3478,9 +3484,10 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
       blocks.push(tinyPara({ sectionEnd: { ...curSection, ...(front ? { front: true } : { lead: true }) } }));
       curSection = { ...curSection, front: undefined, frontStart: undefined, lead: undefined, titlePg: false, restart: true };
     }
-    // 页顶的窄条（公开号、条码）落在正文区域里的扫描页：同样从新的一页开始，窄条才在页顶（见 ScanPlan.topStrip）。
-    // 落在页眉区域的（其他页的正文都排在它下面）写进这一页的页眉，不占正文，不必换页
-    const stripBreak = flow && pi > 0 && [...(scanPlan.get(pg)?.topStrip ?? [])].some((im) => !inMarginZone(im.y0, im.y1));
+    // 有页顶窄条（公开号、条码）的扫描页：同样从新的一页开始，窄条才在页顶（见 ScanPlan.topStrip）。落在页眉区域里的
+    // 窄条以前写进这一页的页眉、不换页，可页眉按多数页取一套：这一页不是代表页时窄条就丢了（扉页续页用首页的空页眉，
+    // 2026-12-04 会话 631b913a），是代表页时又印到了别的页上；现在一律留在正文
+    const stripBreak = flow && pi > 0 && (scanPlan.get(pg)?.topStrip?.size ?? 0) > 0;
     // 可编辑排版：纸张大小与全文不同的整页图页（横向的附图页夹在纵向的页中间）单独成节，用自己的纸张；
     // 回到全文纸张的下一页同样另起一节。分节符本身换页，不再另加分页
     let sized = false;
@@ -3710,7 +3717,8 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
     for (const img of pics) {
       const side = sideOfImage(img);
       // 流式模式：页眉页脚区域的图片（徽标）写进页眉页脚，每页都在原位置，不随正文移动
-      if (inMarginZone(img.y0, img.y1)) { (flow ? hf[pi].imgs : anchor.images!).push(img); continue; }
+      // 扫描页上只这一页有的页顶窄条（ScanPlan.topStrip：公开号、条码）不是页眉，留在正文
+      if (inMarginZone(img.y0, img.y1) && !(flow && scanPlan.get(pg)?.topStrip?.has(img))) { (flow ? hf[pi].imgs : anchor.images!).push(img); continue; }
       const beside = besideOf(img, side);
       if (beside.length) {
         if (flow) floatBeside(img, side, beside);

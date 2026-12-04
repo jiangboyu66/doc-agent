@@ -3608,6 +3608,25 @@ await test("水印（watermark-confidential.pdf，2026-12-04 会话 c33c9324 SON
   }
 });
 
+await test("扫描件扉页续页的页顶窄条（scan-front-strip.pdf，2026-12-04 会话 631b913a WO2017038541A1 100 页版）：说明书页都有重复页眉时，只第 2 页有的公开号与条码不再当成没保留的页眉页脚块删掉，也不写进页眉（页眉按多数页取一套，这一页用不上），留在第 2 页正文开头、这一页从新的一页开始", async () => {
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const { data, report } = await pdfToDocx(await fixture("scan-front-strip.pdf"), { mode: "flow", scanBlocks: true });
+  assert(!report.notes.some((n) => /没有保留/.test(n)), `没有删掉的页眉页脚块：${report.notes.join(" / ")}`);
+  const pkg = new ZipPackage(data);
+  const doc = pkg.readText("word/document.xml");
+  const paras = doc.match(/<w:p [^>]*>[\s\S]*?<\/w:p>/g) ?? [];
+  const text = (p: string) => p.replace(/<[^>]+>/g, "").trim();
+  const strip = paras.findIndex((p) => p.includes("<w:drawing>"));
+  assert(strip > 0, "正文里有第 2 页的窄条");
+  eq((paras[strip].match(/<w:drawing>/g) ?? []).length, 4, "公开号的三段字与条码都在这一段");
+  eq(paras.filter((p) => p.includes("<w:drawing>")).length, 1, "正文里只有这一段图片");
+  assert(paras.slice(0, strip).some((p) => text(p) === "FRONT PAGE") && text(paras[strip + 1]) === "FRONT PAGE CONTINUED", "窄条在第 1 页之后、第 2 页标题之前");
+  assert(paras[strip - 1].includes('w:val="PageStart"'), "第 2 页从新的一页开始，窄条在页顶");
+  // 说明书页的重复页眉仍写进页眉，窄条不在任何页眉里
+  const headers = pkg.names().filter((n) => /^word\/header\d+\.xml$/.test(n)).map((n) => pkg.readText(n));
+  eq(headers.reduce((k, h) => k + (h.match(/<w:drawing>/g) ?? []).length, 0), 3, "页眉里只有说明书页的公开号、PCT 号");
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);
 if (failed.length) {
