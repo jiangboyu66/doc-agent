@@ -95,6 +95,8 @@ export interface Para {
   /** 区域（栏 / 页）的最后一段、第一段：流式模式下用于合并被分栏、分页切断的段落 */
   regionEnd?: boolean;
   regionStart?: boolean;
+  /** 识别文字层（扫描件）上的段落：字号按字种给、逐行忽大忽小，跨页合并时字号放宽比较 */
+  ocr?: boolean;
   /** 最后一行排满到右边界（段落可能在此被切断） */
   lastFull?: boolean;
   /** 原 PDF 中新的一页从这一段开始（流式模式）：写成 lastRenderedPageBreak，浏览器预览据此分页 */
@@ -247,9 +249,52 @@ function leadLabels(l: Line): number {
   }
   return k;
 }
+/**
+ * 行首的横线是上一行末尾片假名词的长音（"フ レ" / "— 厶"：识别文字层把长音"ー"认成破折号"—"），不是列表符号。
+ * 当成列表符号时，"フレーム""パッケージ""ハードディスク"等词在行尾断开、下一行另起一段（2026-12-04 WO2017038541A1）。
+ * 上一行以数字结束时同理：附图标记 "20-15" 在 "20" 后折行，"-15" 不是列表项
+ */
+const longVowel = (prev: string, first: string): boolean => /^[—–\-ー]$/.test(first) && /[ァ-ヶ\d]$/.test(prev.trimEnd());
 /** 行首是编号、后面隔着制表间距（不是普通的词间空格）：新的条款 / 列表项 */
 const labelHead = (l: Line): boolean => labelLead(l, 0.3 * l.size);
-const BULLET = /^(\[ ?\d(?: ?\d){0,3} ?\]|[•·▪■□◆◇○●◦‣⁃∙➢➤►▸☐☑☒\-–—*]|\(?\d{1,3}[.)、]|\(?[a-zA-Z][.)]|\([ivxIVX]+\)|[ivxIVX]+[.)]|[一二三四五六七八九十]+[、.．])$/;
+/**
+ * 识别文字层（扫描件）里被拆成几个文字片段的段落号 / 权利要求号："[01" "00]"、"[01" "0 1" "]"、"[ 請 求 項" "1 0 ]"：
+ * 识别框之间留了两三磅的空隙，编号认不出来，"[01" 之后到正文的大间距被当成制表间距，首行单独成段、正文的边界按页边算，
+ * 一段话断成几段分别翻译（2026-12-04 WO2017038541A1 100 页版：[0100]、[0101]、[0113]、[0117]、[0119]、[0121]、[0131]
+ * 等 14 段，权利要求书 [請求項 1] 起每一项）。合成一个片段（去掉中间的空格），后面的判断按普通的段落号处理。
+ * 附图说明的 "[図N]" 同样是每一条的编号：认不出时，排满一行的上一条以句号结束，下一条被当成同一段的续行并进去
+ */
+function joinSplitLabel(l: Line): void {
+  const first = l.spans[0];
+  if (!first || first.img || l.spans.length < 3) return;
+  const head = first.text.trim();
+  if (!head.startsWith("[") || head.includes("]")) return;
+  let text = head;
+  for (let k = 1; k < Math.min(l.spans.length - 1, 4); k++) {
+    const s = l.spans[k];
+    if (s.img || s.x0 - l.spans[k - 1].x1 > Math.max(first.size, s.size)) return;
+    const t = s.text.trim();
+    // 右括号和后面的正文认在同一个识别框里（"[ 図" "12" "] 注目被写体…"）：括号归编号，其余的字留作正文
+    const close = t.indexOf("]");
+    const rest = close >= 0 ? t.slice(close + 1).trim() : "";
+    text += close >= 0 ? t.slice(0, close + 1) : t;
+    if (close < 0) continue;
+    const label = text.replace(/\s+/g, "");
+    if (!/^\[(?:[\dIlO]{2,6}|請求項\d{1,3}|図\d{1,3})\]$/.test(label)) return;
+    const parts = l.spans.slice(0, k + 1);
+    const sum = (f: (x: Span) => number | undefined) => (parts.every((x) => f(x) !== undefined) ? parts.reduce((t, x) => t + f(x)!, 0) : undefined);
+    // 括号后还有正文时，按字数估出括号的右端，正文从那里起排
+    const cut = rest ? s.x0 + ((s.x1 - s.x0) * (s.text.indexOf("]") + 1)) / Math.max(1, s.text.length) : s.x1;
+    const merged: Span = {
+      ...first, text: label, x1: cut, top: Math.min(...parts.map((x) => x.top)), bottom: Math.max(...parts.map((x) => x.bottom)),
+      ...(rest ? { natural: undefined, wordW: undefined } : { natural: sum((x) => x.natural), wordW: sum((x) => x.wordW) }),
+    };
+    const tail: Span[] = rest ? [{ ...s, text: rest, x0: cut + 0.3 * s.size, natural: undefined, wordW: undefined }] : [];
+    l.spans.splice(0, k + 1, merged, ...tail);
+    return;
+  }
+}
+const BULLET = /^(\[ ?\d(?: ?\d){0,3} ?\]|\[ ?(?:請 ?求 ?項|図) ?\d(?: ?\d){0,2} ?\]|[•·▪■□◆◇○●◦‣⁃∙➢➤►▸☐☑☒\-–—*]|\(?\d{1,3}[.)、]|\(?[a-zA-Z][.)]|\([ivxIVX]+\)|[ivxIVX]+[.)]|[一二三四五六七八九十]+[、.．])$/;
 const CJK = /[⺀-鿿豈-﫿＀-￯　-〿]/;
 
 /**
@@ -1289,9 +1334,14 @@ const textStart = (l: Line) => (labelLead(l) ? Math.min(l.spans[1].x0, l.x0 + 0.
 
 function localEdges(lines: Line[], r: Region): number[] {
   return lines.map((l, i) => {
-    const near = lines.slice(Math.max(0, i - 4), i + 5).filter((o) => Math.abs(o.x0 - l.x0) <= 20 && Math.abs(o.size - l.size) <= 0.15 * l.size);
+    // 识别文字层（扫描件）：行的左右端按识别框算，满行的右端参差五六磅，字号也按字种忽大忽小：右端在一个字宽以内、
+    // 字号按行里最大的字号比，才找得到这条边界。否则每行都退回区域右边界（WO2017038541A1 说明书页 554.5，正文止于
+    // 520–527），末行排满的段落被当成没排满，跨页的句子在页首断开
+    const em = lineEm(l);
+    const near = lines.slice(Math.max(0, i - 4), i + 5).filter((o) => Math.abs(o.x0 - l.x0) <= 20 &&
+      (ocrLayer ? Math.abs(lineEm(o) - em) <= 0.2 * em : Math.abs(o.size - l.size) <= 0.15 * l.size));
     const edge = Math.max(...near.map((o) => o.x1));
-    return near.filter((o) => edge - o.x1 <= 1.5).length >= 3 ? edge : r.x1;
+    return near.filter((o) => edge - o.x1 <= (ocrLayer ? Math.max(1.5, em) : 1.5)).length >= 3 ? edge : r.x1;
   });
 }
 
@@ -1372,14 +1422,20 @@ function markProseLines(lines: Line[], r: Region, edges: number[], ctx?: Ctx): v
     return out;
   };
   const wide = lines.map((l) => gapsOf(l).filter((g) => g.x1 - g.x0 > limit(l)));
-  const aligned = (i: number) => wide[i].some((g) => {
+  const alignedGap = (i: number, g: { x0: number; x1: number }) => {
     let n = 0;
     for (let j = Math.max(0, i - 3); j <= Math.min(lines.length - 1, i + 3); j++) {
       // 对齐：空隙后的字从同一处起排（制表位、右栏的左边界），或空隙前的字在同一处结束（左栏的右边界）
       if (j !== i && wide[j].some((h) => Math.min(g.x1, h.x1) > Math.max(g.x0, h.x0) && (Math.abs(g.x1 - h.x1) <= 2 || Math.abs(g.x0 - h.x0) <= 2))) n++;
     }
     return n >= 2;
-  });
+  };
+  // 识别文字层：一行里有五六处宽空隙（符号说明 "1 ， 1 A ,1 B …" 每项之间 15–18pt），邻行的空隙难免有一处碰巧对上。
+  // 表格的一行，宽空隙大都是栏间距、都对得上；所以要一半以上的宽空隙与邻行对齐才算
+  const aligned = (i: number) => {
+    const k = wide[i].filter((g) => alignedGap(i, g)).length;
+    return ocrLayer ? k > 0 && 2 * k >= wide[i].length : k > 0;
+  };
   const continues = (l: Line, n: Line | undefined): boolean => !!n && !labelHead(n) &&
     Math.abs(lineEm(n) - lineEm(l)) <= 0.15 * lineEm(l) && n.baseline > l.baseline && n.baseline - l.baseline <= 1.75 * lineEm(l) &&
     (Math.abs(n.x0 - l.x0) <= 3 || Math.abs(n.x0 - textStart(l)) <= 3);
@@ -1388,6 +1444,11 @@ function markProseLines(lines: Line[], r: Region, edges: number[], ctx?: Ctx): v
     if (!wide[i].length || aligned(i)) return;
     const gaps = gapsOf(l).map((g) => g.x1 - g.x0);
     const max = Math.max(...gaps), em = lineEm(l);
+    // 识别文字层（扫描件）：词距按识别框算，没认出的字（"Bu[ll]et"、"Se i tz"）留下空隙，宽的有三四个字宽；
+    // 不与邻行对齐的空隙都是行内的字距、词距，不是制表位（2026-12-04 WO2017038541A1：引用文献、符号说明一行一段）
+    // 冒号后只有一处宽空隙的是填写栏（"International Application Number:⇥PCT/…"，值靠右排），仍是制表位
+    const field = wide[i].length === 1 && l.spans.some((sp, k) => k > 0 && sp.x0 - l.spans[k - 1].x1 > limit(l) && /[:：]\s*$/.test(l.spans[k - 1].text));
+    if (ocrLayer && max <= 4 * em && !field) { proseLines.add(l); return; }
     if (body[i] && gaps.length >= 3 && max <= 3.5 * em) { proseLines.add(l); return; }
     if (i > 0 && body[i - 1] && continues(lines[i - 1], l) && gaps.length >= 2 && max <= 2.5 * em) { proseLines.add(l); return; }
     const pos = gaps.filter((g) => g > 0).sort((a, b) => a - b);
@@ -1400,6 +1461,10 @@ function markProseLines(lines: Line[], r: Region, edges: number[], ctx?: Ctx): v
 function groupParagraphs(lines: Line[], r: Region, ctx?: Ctx): Array<{ lines: Line[]; edge: number }> {
   const paras: Line[][] = [];
   const paraEdge: number[] = [];
+  // 每段续行的左边界：第一条按折行（或居中）接进来的行的起点。原来直接取第二行；按"句子没写完"接进来的分项行
+  // （权利要求的各要素，比正文缩进一两个字）不算，否则它后面的折行回到正文左边界时对不上
+  const contLeft: Array<number | null> = [];
+  if (ocrLayer) for (const l of lines) joinSplitLabel(l);
   const edges = localEdges(lines, r);
   markProseLines(lines, r, edges, ctx);
   const wraps = wrapEdges(lines, r, edges);
@@ -1424,16 +1489,34 @@ function groupParagraphs(lines: Line[], r: Region, ctx?: Ctx): Array<{ lines: Li
       const gapOk = gap > 0.5 * a.size && gap <= maxGap && (!pitch || Math.abs(gap - pitch) <= 0.2 * pitch + 0.6);
       const firstText = l.spans[0].text.trim().split(/\s+/)[0] ?? "";
       // 新的条款 / 列表项（"1.2⇥…""(b)⇥…"）另起一段
-      const startsBullet = (BULLET.test(firstText) && l.spans.length > 1) || labelHead(l);
+      // 识别文字层：行首的 "G." "V." 和后面的姓连在同一个识别框里，或只隔一个普通空格（引用文献的作者名
+      // "G. Vogiatzis"、"V. Ramesh"），不是列表编号；列表编号后面隔着制表间距
+      const inBox = ocrLayer && /^[A-Za-z]\.$/.test(firstText) &&
+        (l.spans[0].text.trim() !== firstText || (l.spans.length > 1 && l.spans[1].x0 - l.spans[0].x1 <= 0.6 * l.size) ||
+          (/,$/.test(lineString(a)) && /^[A-Z]\.\s*[A-Z]/.test(lineString(l))));
+      const startsBullet = ((BULLET.test(firstText) && l.spans.length > 1) || labelHead(l)) && !inBox && !longVowel(lineString(a), firstText);
       // 自动折行的判据：下一行的第一个词放不进上一行剩余的空间
       const edge = Math.max(wraps[idx - 1] ?? r.x1, a.x1);
-      const wrapped = a.x1 + firstWordWidth(l) + 0.25 * a.size > edge - 0.5;
-      const bodyLeft = P.length >= 2 ? P[1].x0 : null;
+      // 识别文字层（扫描件）：行的左右端按识别框算，同一段的满行右端参差近一个字宽（[0018]"…雲台3 0 _ 1乃至3" 止于 517.4，
+      // 版心右界 526.2），下一行若以窄字（"0 _ N"、"2 の"）开头，按字宽看放得进上一行，一句话在行尾断成两段分别翻译
+      // （2026-12-04 WO2017038541A1 100 页版：说明书里 100 多处）。到右界不足 1.2 个字宽、末尾不是句末标点或冒号的行是折行
+      // （行尾带一个识别出的小图块的行会把右界撑出去一个字宽，所以按 1.5 个字宽）
+      const ta = lineString(a), tl = lineString(l);
+      const nearEdge = ocrLayer && a.x1 >= edge - 1.5 * lineEm(a);
+      const ocrWrap = nearEdge && !/[。．.！!？?：:]$/.test(ta);
+      const wrapped = a.x1 + firstWordWidth(l) + 0.25 * a.size > edge - 0.5 || ocrWrap;
+      // 左边界的容差：识别框的左端也参差（续行从 113.8–117.6 起排，"N-D Image" 从 120 起排），以左括号开头的行，括号的
+      // 笔画落在字框右半边，识别框还要再靠右半个字宽；上一行排到右界、句子没写完时，下一行只可能是续行，
+      // 再放宽到 1.5 个字宽（符号说明的续行从 114–130 起排）。按 3pt 判断，续行被当成另一段的开头
+      const leftTol = ocrLayer
+        ? Math.max(3, (ocrWrap ? 1.5 : 0.7) * lineEm(l)) + (/^[(（「『【〔［[]/.test(tl) ? 0.5 * lineEm(l) : 0)
+        : 3;
+      const bodyLeft = contLeft[paras.length - 1] ?? null;
       // 首行以编号开头（悬挂缩进）：续行与编号后的正文对齐
       const aIsBullet = (BULLET.test(P[0].spans[0].text.trim()) && P[0].spans.length > 1) || labelLead(P[0], 0.1 * P[0].size);
       const leftOk = bodyLeft !== null
-        ? Math.abs(l.x0 - bodyLeft) <= 3
-        : l.x0 <= P[0].x0 + 3 || (aIsBullet && Math.abs(l.x0 - P[0].spans[1].x0) <= 3) ||
+        ? Math.abs(l.x0 - bodyLeft) <= leftTol
+        : l.x0 <= P[0].x0 + leftTol || (aIsBullet && Math.abs(l.x0 - P[0].spans[1].x0) <= leftTol) ||
           // 编号比悬挂缩进还宽（"10.12""72.152"）：首行正文被推到下一个制表位，续行仍从悬挂缩进处起排、落在编号下方
           (aIsBullet && l.x0 > P[0].x0 + 3 && l.x0 < P[0].spans[1].x0 - 3 && P[0].spans[0].x1 > l.x0 - 1) ||
           // 编号伸在左边距里、首行正文空一两个字起排（日文专利"[0006]本技術…"，2026-11-26 WO2017038541A1）：续行从正文
@@ -1452,8 +1535,9 @@ function groupParagraphs(lines: Line[], r: Region, ctx?: Ctx): Array<{ lines: Li
       // 目录（流式模式）：每条自成一段——上一行以引导点和页码结束就另起一段；条目的标题折成两行时（只有最后一行带引导点），
       // 前面的行接到这一条里
       const contents = ctx?.mode === "flow";
-      if (contents && contentsLine(a)) { paras.push([l]); paraEdge.push(edges[idx]); return; }
+      if (contents && contentsLine(a)) { paras.push([l]); paraEdge.push(edges[idx]); contLeft.push(null); return; }
       if (contents && contentsLine(l) && !P.some(contentsLine) && sizeOk && gapOk && leftOk && !hasBigGap(a, true) && !isCentered(a, r)) {
+        if (contLeft[paras.length - 1] === null) contLeft[paras.length - 1] = l.x0;
         P.push(l);
         paraEdge[paraEdge.length - 1] = Math.max(paraEdge[paraEdge.length - 1], edges[idx]);
         return;
@@ -1464,7 +1548,25 @@ function groupParagraphs(lines: Line[], r: Region, ctx?: Ctx): Array<{ lines: Li
         const t = P.map(lineString).join(" ");
         return (t.match(/[“「『]/g) ?? []).length > (t.match(/[”」』]/g) ?? []).length;
       })();
-      if (sizeOk && gapOk && (!startsBullet || inlineToken) && !hasBigGap(l) && (((wrapped || runOn || quoteOpen) && leftOk && !hasBigGap(a, true)) || centered)) {
+      // 一句话按要素分行排（日文专利的权利要求、"構成"：每个要素另起一行、缩进一两个字，"…取得部と、" / "前記時間情報が…"，
+      // "…を備える" / "請求項1に記載の映像処理装置。"）：每行单独成段，译文按日文语序逐行译出，"还具备……" 在前、
+      // "(1)至(9)中任一项所述的视频处理装置。" 在后（2026-12-04 WO2017038541A1 会话 10e5bfd1）。上一行以逗号结束，
+      // 或以平假名结束（谓语、助词：句子没写完）而下一行写完这句（以句号结束），下一行从正文左边界到缩进三个字之间起排，
+      // 就是同一句话，接进这一段；下一行以格助词（を、に、が、で、へ）开头的也是（"…処理部と" / "を備える" / "映像処理システム。"）。
+      // 标题以名词结束、后面一行不会在同一行写完一句，不在此列
+      const base = bodyLeft ?? (aIsBullet ? P[0].spans[1].x0 : P[0].x0);
+      // 行首的 "(2)" 后面紧接 "に記載の""又は（5)""乃至（9)"：是引用前面的项（"(2)に記載の映像処理装置。"），不是新的一项
+      const citesItem = startsBullet && /^[(（]\s*\d{1,3}\s*[)）]\s*(?:[\u3041-\u3096]|又\s*は|乃\s*至|及\s*び|若\s*し\s*く\s*は|並\s*び\s*に)/.test(tl);
+      const element = ctx?.mode === "flow" && (!startsBullet || citesItem) && !hasBigGap(a, true) && CJK.test(ta.slice(-1)) &&
+        (/[、，,]$/.test(ta) || (/[\u3041-\u3096]$/.test(ta) && (/[。．]$/.test(tl) || /^[をにがでへ]/.test(tl)))) &&
+        l.x0 >= base - leftTol && l.x0 <= base + 3 * lineEm(l);
+      // 识别文字层的日文段落中间，句号恰好落在行尾：日文的新段落缩进一字或带段落号，不缩进、排到右界的下一行是同一段
+      // （"…順次取得される。" / "他のカメラ装置20についても同様"）
+      const sentenceWrap = nearEdge && /[。．]$/.test(ta) && /[\u3041-\u30ff]/.test(ta) && !startsBullet && bodyLeft !== null &&
+        Math.abs(l.x0 - bodyLeft) <= Math.max(3, 0.7 * lineEm(l));
+      if (sizeOk && gapOk && (!startsBullet || inlineToken || element) && !hasBigGap(l) &&
+        (((wrapped || runOn || quoteOpen || sentenceWrap) && leftOk && !hasBigGap(a, true)) || centered || element)) {
+        if (contLeft[paras.length - 1] === null && !(element && !((wrapped || runOn || quoteOpen) && leftOk) && !centered)) contLeft[paras.length - 1] = l.x0;
         P.push(l);
         paraEdge[paraEdge.length - 1] = Math.max(paraEdge[paraEdge.length - 1], edges[idx]);
         return;
@@ -1472,6 +1574,7 @@ function groupParagraphs(lines: Line[], r: Region, ctx?: Ctx): Array<{ lines: Li
     }
     paras.push([l]);
     paraEdge.push(edges[idx]);
+    contLeft.push(null);
   });
   return paras.map((lines, i) => ({ lines, edge: paraEdge[i] }));
 }
@@ -1897,8 +2000,12 @@ function buildPara(lines: Line[], r: Region, blockEdge: number, ctx: Ctx): Para 
     // 末行排满到右边界：以文字块自己的右边缘为准（版心可能被页码等撑宽，比正文的右边缘更靠右）
     // 左对齐的西文段落末行停在句子中间（没有句末标点、占了大半行宽）：下一页 / 下一栏接着写，也算排满
     lastFull: fullEdge - lastLine.x1 <= Math.max(3, 0.04 * W) || atColumnEdge || atOwnEdge ||
-      (align === "left" && openEnded(lastLine, fullEdge)),
+      (align === "left" && openEnded(lastLine, fullEdge)) ||
+      // 识别文字层：行尾参差、右边界找不准（行尾带识别出的小图块的行把边界撑出去），排到区域宽度的 85% 以上、
+      // 末尾不是句末标点的末行也算排满（页末 "…説明するフロ" / 下页 "ーチャートである。"）
+      (ocrLayer && lastLine.x1 - r.x0 >= 0.85 * (r.x1 - r.x0) && !/[。．.！!？?：:]$/.test(lineString(lastLine))),
     kind: "p", runs: runs.filter((_, k) => kept[k]), align, indLeft, indRight, firstLine, ...(labelTab && tabs.length === 1 ? { labelTab: true } : {}),
+    ...(ocrLayer ? { ocr: true } : {}),
     spaceBefore: 0, lineHeight, tabs: tabs.sort((a, b) => a.pos - b.pos), size,
     lineFits: lineFits.map((f) => ({ ...f, start: remap(f.start), end: remap(f.end) })),
   };
@@ -4095,9 +4202,10 @@ function mergeSplitParagraphs(blocks: Block[], ctx: Ctx) {
     // 上一段在句子中间断开、这一行以句末标点收尾，仍是续行（居中的标题不以句号结尾）
     const strayCenter = b.align === "center" && !b.runs.some((r) => r.br) && /[。.!?！？；;]["'”’)\]]?$/.test(bt) && !/[.!?。！？:：；;]["'”’)\]]?$/.test(at);
     if (!(a.align === "both" || a.align === "left") || !(b.align === "both" || b.align === "left" || strayCenter)) return false;
-    if (Math.abs(a.size - b.size) > 0.3 || Math.abs(b.firstLine) > 0.3 * b.size) return false;
+    // 识别文字层的段落字号按字种给、逐行忽大忽小（同一页的正文 8–11.5pt）：相差不超过三成就算同一字号
+    if (Math.abs(a.size - b.size) > (a.ocr && b.ocr ? Math.max(0.3, 0.3 * Math.max(a.size, b.size)) : 0.3) || Math.abs(b.firstLine) > 0.3 * b.size) return false;
     if (isHeadingCandidate(a, bodySize, bodyFont) || isHeadingCandidate(b, bodySize, bodyFont)) return false;
-    if (!at || !bt || BULLET.test(bt.split(/\s/)[0]) || CLAUSE_LABEL.test(bt.split(/\s/)[0])) return false;
+    if (!at || !bt || ((BULLET.test(bt.split(/\s/)[0]) && !longVowel(at, bt.split(/\s/)[0])) || CLAUSE_LABEL.test(bt.split(/\s/)[0]))) return false;
     // 图题、表题自成一段（"TABLE V: …""Fig. 2: …"），不能并进上一段
     if (/^((fig\.?|figure|table)\s*[\dIVXLC]+[a-z]?\s*[:.．：]|TABLE\s+[IVXLC\d]+\b|[图表]\s*\d+)/i.test(bt)) return false;
     // 悬挂缩进的条款在页首接着排：下一页第一段没有编号、左缩进与上一页末段的正文对齐，就是同一条款的续行

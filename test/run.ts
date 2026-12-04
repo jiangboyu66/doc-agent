@@ -3554,6 +3554,31 @@ await test("扫描附图里转了向的小标注、虚线框（scan-drawing-labe
   }
   eq(lost, 0, "流程图页底图上块以外抹掉的墨迹（像素）");
 });
+await test("识别文字层上的日文专利（scan-ocr-patent.pdf，2026-12-04 WO2017038541A1 100 页版，会话 10e5bfd1）：识别框左右端参差、字号忽大忽小，一段话仍是一段——折行处右端差一个字、下一行以窄字开头；长音认成破折号落在行首；段落号拆成两块；跨页续行字号变小；附图说明的每个图号一段；\"構成\"、权利要求按要素分行的一句话合成一段（\"…さらに備える\" 与 \"(1)乃至(9)…に記載の映像処理装置。\"）；符号说明一段", async () => {
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const { data, report } = await pdfToDocx(await fixture("scan-ocr-patent.pdf"), { mode: "flow", scanBlocks: true });
+  eq(report.textCoverage, 1, `文字完整性，缺失：${report.missing}`);
+  const xml = new ZipPackage(data).readText("word/document.xml").replace(/<w:txbxContent>[\s\S]*?<\/w:txbxContent>/g, "");
+  const paras = (xml.match(/<w:p [^>]*>[\s\S]*?<\/w:p>/g) ?? []).map((p) => p.replace(/<[^>]+>/g, "").replace(/[\s\u3000]/g, "")).filter(Boolean);
+  const one = (start: string, end: string, has?: string) => {
+    const p = paras.find((x) => x.startsWith(start));
+    assert(p && p.endsWith(end) && (!has || p.includes(has)), `${start} 应为一整段、以"${end}"结束：${p?.slice(0, 60)}…${p?.slice(-20)}`);
+  };
+  one("[0018]", "調整される。", "雲台30_N");            // 右端差一个字、下一行以 "0" 开头
+  one("[0019]", "映像処理部に供給する。", "フレ—ムF");   // 行首的破折号是长音
+  one("[0020]", "に記載されている。", "Szeliski");
+  one("[0021]", "出力画像フレーム出力部に供給する。");    // 跨页，续行字号小一号
+  assert(!paras.some((x) => /^[—\-]/.test(x)), "不应有以破折号开头的段落");
+  one("[図5]", "時系列で表した図である。");
+  one("[図6]", "時系列で表した図である。");
+  assert(paras.includes("前記注目被写体を設定する設定部をさらに備える(1)乃至（9)のいずれかに記載の映像処理装置。"), "構成 (10) 的两行应为一段");
+  one("前記処理部が処理した", "(1)乃至（10)のいずれかに記載の映像処理装置。");
+  one("1,1A,1B", "102入力部");
+  assert(paras.includes("符号の説明") && paras.includes("請求の範囲"), "标题各自成段");
+  one("[請求項1]", "を備える映像処理装置。", "取得部と、前記視点位置情報");
+  one("[請求項2]", "請求項1に記載の映像処理装置。", "であり、前記時間情報");
+  eq(paras.filter((x) => /^(\[0286\])?\(1[01]\)$/.test(x)).length, 2, "構成的编号 (10)(11) 仍各自成段");
+});
 
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);
