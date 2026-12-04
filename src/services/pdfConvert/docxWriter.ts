@@ -375,7 +375,7 @@ class Writer {
     return (
       `<w:sectPr>${refs}${continuous ? '<w:type w:val="continuous"/>' : ""}` +
       `<w:pgSz w:w="${tw(s.pageW ?? m.pageW)}" w:h="${tw(s.pageH ?? m.pageH)}"${(s.pageW ?? m.pageW) > (s.pageH ?? m.pageH) ? ' w:orient="landscape"' : ""}/>` +
-      `<w:pgMar w:top="${tw(m.margins.top)}" w:right="${tw(m.margins.right)}" w:bottom="${tw(m.margins.bottom)}" w:left="${tw(m.margins.left)}" w:header="${tw(m.headerDist ?? 0)}" w:footer="${tw(m.footerDist ?? 0)}" w:gutter="0"/>` +
+      `<w:pgMar w:top="${tw(s.marginTop ?? m.margins.top)}" w:right="${tw(m.margins.right)}" w:bottom="${tw(m.margins.bottom)}" w:left="${tw(m.margins.left)}" w:header="${tw(m.headerDist ?? 0)}" w:footer="${tw(m.footerDist ?? 0)}" w:gutter="0"/>` +
       `${pgNum}${cols}${titlePg}</w:sectPr>`
     );
   }

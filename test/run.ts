@@ -3279,6 +3279,47 @@ await test("专利公报的页码（patent-lead.pdf，2026-12-03 WO2017038541A1 
   for (let k = 2; k < 6; k++) assert(new RegExp(`WO 2017/000541 ${k - 1} PCT/JP2016/000451`).test(headLine(k)), `第 ${k + 1} 页页眉印 ${k - 1}：${headLine(k)}`);
 });
 
+await test("说明书一节的上边距（patent-lead.pdf，2026-12-04 会话 ce775099 WO2017038541A1：“明細書”紧贴页码“1”）：扉页、续页一节用全文的上边距；说明书一节按说明书各页另算，正文与页眉之间留出原文那么多的空白", async () => {
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const run = promisify(execFile);
+  const soffice = process.env.SOFFICE_PATH || "soffice";
+  const hasSoffice = await run(soffice, ["--version"]).then(() => true, () => false);
+  const pdf = await fixture("patent-lead.pdf");
+  const src = await extractPdf(pdf);
+  // 原文：说明书页（第 3–6 页）正文的最高处；续页（第 2 页）最高的一行比它高出一截
+  const topOf = (k: number, skip: RegExp) => Math.min(...src[k].spans.filter((sp) => sp.text.trim() && !skip.test(sp.text)).map((sp) => sp.top));
+  const running = /^(WO 2017\/000541|PCT\/JP2016\/000451|\d+)$/;
+  const descTop = Math.min(...[2, 3, 4, 5].map((k) => topOf(k, running)));
+  assert(descTop - topOf(1, /^$/) > 20, `夹具：说明书页正文比续页低一截（${descTop} / ${topOf(1, /^$/)}）`);
+  const { data } = await pdfToDocx(pdf, { mode: "flow" });
+  const xml = new ZipPackage(data).readText("word/document.xml");
+  const tops = [...xml.matchAll(/<w:sectPr>[\s\S]*?<w:pgMar w:top="(\d+)"[\s\S]*?<\/w:sectPr>/g)].map((m) => Number(m[1]) / 20);
+  assert(tops.length >= 2, `至少两节：${tops.join(" / ")}`);
+  const last = tops[tops.length - 1];
+  assert(tops.slice(0, -1).every((t) => t < last - 20), `扉页、续页一节的上边距比说明书一节的小：${tops.join(" / ")}`);
+  assert(Math.abs(last - (descTop - 2)) <= 1, `说明书一节的上边距按说明书正文的最高处算：${last} / ${descTop}`);
+  if (!hasSoffice) return;
+  // LibreOffice 渲染：说明书各页页眉下第一行的位置与原文相差不到 6 pt（修复前是 30 pt）
+  const dir = await fs.mkdtemp(path.join(tmp, "patent-lead-margin-"));
+  const f = path.join(dir, "patent-lead.docx");
+  await fs.writeFile(f, data);
+  await run(soffice, ["--headless", "--convert-to", "pdf", "--outdir", dir, f], { timeout: 120000 }).catch(() => {});
+  const out = await fs.readFile(path.join(dir, "patent-lead.pdf")).catch(() => null);
+  assert(out, "LibreOffice 应能渲染");
+  const pages = await extractPdf(out!);
+  eq(pages.length, 6, "页数与原文相同");
+  const firstLine = (pg: typeof pages[number]) => Math.min(...pg.spans.filter((sp) => sp.text.trim() && !running.test(sp.text.trim())).map((sp) => sp.top));
+  for (let k = 2; k < 6; k++) {
+    const got = firstLine(pages[k]), want = topOf(k, running);
+    assert(Math.abs(got - want) < 6, `第 ${k + 1} 页正文首行 ${got.toFixed(1)} pt，原文 ${want.toFixed(1)} pt`);
+  }
+  // 扉页没有变：第 1 页正文首行仍在原来的位置
+  assert(Math.abs(firstLine(pages[0]) - topOf(0, /^$/)) < 6, `第 1 页正文首行 ${firstLine(pages[0]).toFixed(1)} pt，原文 ${topOf(0, /^$/).toFixed(1)} pt`);
+});
+
 // ---------------------------------------------------------------------------
 
 await fs.rm(tmp, { recursive: true, force: true });

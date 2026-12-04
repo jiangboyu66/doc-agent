@@ -161,6 +161,11 @@ export interface SectionProps {
   pageH?: number;
   /** 本节从新的一页开始（纸张大小变了的节：分节符本身换页） */
   newPage?: boolean;
+  /**
+   * 本节的上边距（流式模式，与全文不同时）：扉页、前置部分之后的正文一节，正文各页都比扉页低一截起排（专利公报的
+   * 说明书页顶有页眉，正文从页眉下两行起排）；省略时用全文的
+   */
+  marginTop?: number;
 }
 
 /** 页眉 / 页脚（流式模式）：首页、奇数页（默认）、偶数页 */
@@ -3357,8 +3362,12 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
   // 流式模式：上下边距按正文（不含页眉页脚）计算，页眉页脚写进真正的页眉页脚部件
   let mTop = marginTop, mBottom = marginBottom;
   let headerDist: number | undefined, footerDist: number | undefined;
+  /** 正文一节（扉页 lead、前置部分 front 之后）自己的上边距，见 SectionProps.marginTop */
+  let bodyMarginTop: number | undefined;
   if (flow) {
     const bt: number[] = [], bb: number[] = [], ht: number[] = [], fb: number[] = [], ft: number[] = [];
+    /** 每页正文的最高处（不参与排版的页没有） */
+    const topOf: Array<number | undefined> = [];
     // 按原位置分块的扫描页（文字在文本框里、垫着整页扫描图）不参与正文的排版，不用它定版心：签署页底部的
     // “[Signature Page …]”块算进页脚的高度，正文与页脚之间的余量没了，全文的下边距从 37 pt 变成 61 pt（Project Panther APA，
     // 2026-12-03）。整份都是这样的页时照旧
@@ -3369,11 +3378,21 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
       const pics = [...pg.images.filter((im) => !im.behind && im.y0 > pg.height * 0.1 && im.y1 < pg.height * 0.9), ...figures];
       const ys = [...ls.map((l) => l.top), ...tables.map((t) => t.y0), ...pics.map((f) => f.y0)];
       const ye = [...ls.map((l) => l.bottom), ...tables.map((t) => t.y1), ...pics.map((f) => f.y1)];
-      if (ys.length) bt.push(Math.min(...ys));
+      if (ys.length) { bt.push(Math.min(...ys)); topOf[i] = Math.min(...ys); }
       if (ye.length) bb.push(Math.max(...ye));
       for (const l of floating[i]) if (l.top < pg.height / 2) ht.push(l.top); else { fb.push(l.bottom); ft.push(l.top); }
     });
     mTop = Math.max(9, (bt.length ? Math.min(...bt) : 72) - 2);
+    // 全文只有一个上边距，取的是各页正文最高处的最小值。扉页（专利公报第 1–2 页，著录项目从 54 pt 起）比说明书页
+    // （页顶印着页眉，正文从 90 pt 起）高出一截，说明书各页的正文就紧贴在页眉下面，原文页眉与正文之间的两行空白没了
+    // （WO2017038541A1，2026-12-04 会话 ce775099：“明細書”贴着页码“1”）。扉页、前置部分单独成节时，正文一节按
+    // 正文各页另算上边距；比全文的低出半行以上才用，其余照旧
+    const bodyFrom = front ? front.last + 1 : lead;
+    if (bodyFrom !== undefined) {
+      const tops = topOf.slice(bodyFrom).filter((t): t is number => t !== undefined);
+      const own = tops.length ? Math.max(9, Math.min(...tops) - 2) : undefined;
+      if (own !== undefined && own - mTop >= 0.5 * mathCtx.bodySize) bodyMarginTop = own;
+    }
     mBottom = Math.max(9, pageH - (bb.length ? Math.max(...bb) : pageH - 72) - 2);
     // 可编辑排版的版面元素比原文略高（同一高度并排的几条线各占一个极小段落），版心按原文正文的最低处算会正好排满：
     // 原文排到最低处的那一页（主动换页后单独成页的签字页）会被挤出一行到下一页。
@@ -3482,7 +3501,8 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
       curSection = { ...curSection, front: true, frontStart: true, titlePg: false };
     } else if (bodyStart) {
       blocks.push(tinyPara({ sectionEnd: { ...curSection, ...(front ? { front: true } : { lead: true }) } }));
-      curSection = { ...curSection, front: undefined, frontStart: undefined, lead: undefined, titlePg: false, restart: true };
+      curSection = { ...curSection, front: undefined, frontStart: undefined, lead: undefined, titlePg: false, restart: true,
+        ...(bodyMarginTop !== undefined ? { marginTop: bodyMarginTop } : {}) };
     }
     // 有页顶窄条（公开号、条码）的扫描页：同样从新的一页开始，窄条才在页顶（见 ScanPlan.topStrip）。落在页眉区域里的
     // 窄条以前写进这一页的页眉、不换页，可页眉按多数页取一套：这一页不是代表页时窄条就丢了（扉页续页用首页的空页眉，
@@ -3511,7 +3531,8 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
       for (const im of diagram.images) { im.behind = false; anchor.images!.push(im); }
       stats.images += diagram.images.length;
     }
-    let cursor = (flow ? mTop : marginTop) + TINY;
+    // 本节有自己的上边距时（正文一节，见 SectionProps.marginTop），页首按它算
+    let cursor = (flow ? curSection.marginTop ?? mTop : marginTop) + TINY;
     if (flow) {
       hf.push({ head: floating[pi].filter((l) => l.top < pg.height / 2), foot: floating[pi].filter((l) => l.top >= pg.height / 2), imgs: [], mid: pg.height / 2 });
     } else {
