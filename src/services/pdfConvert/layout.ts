@@ -4441,7 +4441,9 @@ function scanBlockBox(b: ScanTextBlock, page: number, no: number): NonNullable<P
   // 调用方回填译文、接续跨栏的段落时要用的版面信息（见 cli/pdf2word.ts 的契约）
   const descr = JSON.stringify({ col: b.col, band: b.band, ...(b.furniture ? { furniture: true } : {}), lines: b.lines, size: b.size, pitch: Math.round(b.pitch * 100) / 100, align: b.align,
     ...(b.bold ? { bold: true } : {}), ...(b.underline ? { underline: b.underline } : {}) });
-  return { x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0, para, wrap: true, name: `pdf2word-block ${page}.${no}`, descr };
+  // 表格的格里的块（1.4.5）：框放宽到格（b.frame），原图仍是原来的大小，按段落的对齐落在原来的位置
+  const fx0 = b.frame ? b.frame.x0 : b.x0, fx1 = b.frame ? b.frame.x1 : b.x1;
+  return { x: fx0, y: b.y0, w: fx1 - fx0, h: b.y1 - b.y0, para, wrap: true, name: `pdf2word-block ${page}.${no}`, descr };
 }
 
 /**

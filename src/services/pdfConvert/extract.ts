@@ -10,7 +10,7 @@ import zlib from "node:zlib";
 import { crc32 } from "../../documents/docx/zip.js";
 import { symbolChar } from "../../documents/docx/symbolFont.js";
 import { isSafeFamily, isSmallCapsFont, parseFontName, measureWord, type FontInfo } from "./fonts.js";
-import { splitScan, type ScanSplit } from "./scanLayer.js";
+import { deskewPixels, printInk, skewOf, splitScan, type ScanSplit } from "./scanLayer.js";
 
 export { parseFontName };
 
@@ -171,6 +171,8 @@ export interface PageModel {
   reoriented?: boolean;
   /** 分层压缩的扫描页（彩色底图 + 蒙版文字层）：蒙版已合成进底图，按扫描图处理（见 flattenLayers） */
   layeredScan?: boolean;
+  /** 彩色的整页扫描按印刷墨迹拆块（1.4.5）前转正的角度（°，字行往右上方斜为正）；没转的不出现 */
+  deskewed?: number;
 }
 
 type M = [number, number, number, number, number, number];
@@ -1160,8 +1162,26 @@ async function extractPage(page: any, index: number, OPS: any, Util: any, opts: 
       scanned = { gray: lone.gray, box: { x0: im.x0, y0: im.y0, x1: im.x1, y1: im.y1 }, image: im };
     }
   }
+  // 彩色的整页扫描（2026-12-03 Series B 认购协议第 33、34 页：淡紫色底、红色印章压着公司名、蓝黑签名的签署页）：原来只有
+  // 单通道的扫描图拆块，彩色的整页保留、标成 unknown，调用方识别文字后整页图换成段落，签名、印章只剩
+  // “〔手写签名：无法辨认〕”“〔印章：…〕”，看不出签了没有。要求分块、没有文字层也没有叠层蒙版时，按印刷墨迹的灰度（printInk：
+  // 红色不算墨迹）拆块，底图用彩色原图抹掉分了块的字形，签名、印章照原样留在底图上
+  let colorScan: { data: Uint8Array | Uint8ClampedArray; ch: 1 | 3 | 4 } | undefined;
+  if (!scanned && opts.scanBlocks && colorPage && !colorPage.swapped && !model.masks.length && !model.spans.some((sp) => sp.text.trim())) {
+    // 歪着扫的（手放的签署页常歪一两度）先转正：歪得多了，一行字的两半连不成一行，一句话拆成两块分开翻译
+    let pixels = colorPage.pixels;
+    let ink = printInk(pixels);
+    const skew = skewOf(ink);
+    if (skew) {
+      pixels = deskewPixels(pixels, skew);
+      ink = printInk(pixels);
+      model.deskewed = Math.round(skew * 100) / 100;
+    }
+    scanned = { gray: ink, box: colorPage.box, image: colorPage.image };
+    colorScan = { data: pixels.data, ch: pixels.ch };
+  }
   if (scanned) {
-    const split = splitScan(scanned.gray, scanned.box, model.spans.map((sp) => ({ x0: sp.x0, y0: sp.top, x1: sp.x1, y1: sp.bottom, text: sp.text, baseline: sp.baseline, size: sp.size })), { blocks: opts.scanBlocks });
+    const split = splitScan(scanned.gray, scanned.box, model.spans.map((sp) => ({ x0: sp.x0, y0: sp.top, x1: sp.x1, y1: sp.bottom, text: sp.text, baseline: sp.baseline, size: sp.size })), { blocks: opts.scanBlocks, color: colorScan });
     if (split) {
       // 文字层两段数字之间、只在图里的小数点（"12 5" → "12.5"）：写回文字层（点已从格线图上抹掉）。同一段里的从后往前改
       for (const pt of [...(split.formPoints ?? [])].sort((a, b) => b.text - a.text || b.at - a.at)) {

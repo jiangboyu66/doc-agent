@@ -3413,6 +3413,121 @@ await test("分层压缩的扫描签署页（layered-signature.pdf，2026-12-03 
   }
 });
 
+// 文本框名字 → 它的版面信息（descr）、位置与大小（pt）；名字 → 图（word/media 里的 PNG）
+const boxesOf = (xml: string, prefix: string) => {
+  const out: Array<{ name: string; info: any; x: number; y: number; w: number; h: number }> = [];
+  for (const m of xml.matchAll(/<wp:anchor\b[\s\S]*?<\/wp:anchor>/g)) {
+    const a = m[0], name = /<wp:docPr [^>]*name="([^"]+)"/.exec(a)?.[1] ?? "";
+    if (!name.startsWith(prefix)) continue;
+    const descr = /<wp:docPr [^>]*descr="([^"]*)"/.exec(a)?.[1] ?? "{}";
+    const off = [...a.matchAll(/<wp:posOffset>(-?\d+)<\/wp:posOffset>/g)].map((x) => Number(x[1]) / 12700);
+    const ext = /<wp:extent cx="(\d+)" cy="(\d+)"/.exec(a)!;
+    out.push({ name, info: JSON.parse(descr.replace(/&quot;/g, '"').replace(/&amp;/g, "&")), x: off[0], y: off[1], w: Number(ext[1]) / 12700, h: Number(ext[2]) / 12700 });
+  }
+  return out;
+};
+const pictureOf = (zip: InstanceType<typeof ZipPackage>, name: string) => {
+  const xml = zip.readText("word/document.xml");
+  const at = xml.indexOf(`name="${name}"`);
+  assert(at >= 0, `有图 ${name}`);
+  const rid = /r:embed="([^"]+)"/.exec(xml.slice(at))![1];
+  const rels = zip.readText("word/_rels/document.xml.rels");
+  const target = new RegExp(`Id="${rid}"[^>]*Target="([^"]+)"`).exec(rels)?.[1] ?? new RegExp(`Target="([^"]+)"[^>]*Id="${rid}"`).exec(rels)![1];
+  return zip.read(`word/${target}`);
+};
+/** RGB、无隔行、每行滤波方式 0 的 PNG（引擎的 encodePng 写的彩色图）解成每像素三个字节 */
+const decodeRgbPng = (png: Buffer) => {
+  const w = png.readUInt32BE(16), h = png.readUInt32BE(20);
+  assert(png[24] === 8 && png[25] === 2, "只解 8 位 RGB PNG");
+  const parts: Buffer[] = [];
+  for (let at = 8; at < png.length;) {
+    const len = png.readUInt32BE(at);
+    if (png.toString("ascii", at + 4, at + 8) === "IDAT") parts.push(png.subarray(at + 8, at + 8 + len));
+    at += 12 + len;
+  }
+  const raw = zlibSync.inflateSync(Buffer.concat(parts));
+  const data = new Uint8Array(w * h * 3);
+  for (let y = 0; y < h; y++) {
+    assert(raw[y * (3 * w + 1)] === 0, "只解滤波方式 0 的行");
+    data.set(raw.subarray(y * (3 * w + 1) + 1, y * (3 * w + 1) + 1 + 3 * w), y * 3 * w);
+  }
+  return { w, h, data };
+};
+
+await test("彩色扫描的签署页（colour-signature.pdf，2026-12-03 Series B 认购协议第 33、34 页）：分块模式下按印刷墨迹拆块、歪的先转正；“IN WITNESS WHEREOF”两行是一块；底图是彩色原图，印章的红、签名的蓝留着，印刷的黑字抹掉；逐行一致模式照旧整页保留", async () => {
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
+  const pdf = await fixture("colour-signature.pdf");
+  const pages = await extractPdf(pdf, { scanBlocks: true });
+  assert(!!pages[1].scan?.textBlocks?.blocks.length, "第 2 页拆成了块");
+  assert(Math.abs((pages[1].deskewed ?? 0) - 1.2) <= 0.3, `转正约 1.2°：${pages[1].deskewed}`);
+  const { data, report } = await pdfToDocx(pdf, { mode: "flow", scanBlocks: true });
+  assert(report.scanPages?.blocks?.includes(2) && !report.scanPages?.unknown?.includes(2), `第 2 页按原位置分块：${JSON.stringify(report.scanPages)}`);
+  const zip = new ZipPackage(data);
+  const blocks = boxesOf(zip.readText("word/document.xml"), "pdf2word-block 2.").sort((a, b) => a.y - b.y);
+  assert(blocks.length >= 10, `签署页的块：${blocks.length}`);
+  eq(blocks[0].info.lines, 2, "“IN WITNESS WHEREOF …”首行缩进的两行是一块");
+  assert(blocks.every((b) => b.info.col === "X"), "签署栏都在右半页也不分栏");
+  const bg = decodeRgbPng(pictureOf(zip, "pdf2word-scan 2"));
+  let red = 0, blue = 0;
+  for (let i = 0; i < bg.w * bg.h; i++) {
+    const r = bg.data[3 * i], g = bg.data[3 * i + 1], b = bg.data[3 * i + 2];
+    if (r > 180 && g < 130 && b < 140) red++;
+    if (b > r + 40 && b > g + 40 && r < 120) blue++;
+  }
+  assert(red > 0.004 * bg.w * bg.h, `两个印章的红留在底图上（${red} 像素）`);
+  assert(blue > 0.0008 * bg.w * bg.h, `三个签名的蓝留在底图上（${blue} 像素）`);
+  // 块里的黑字抹掉了（签名线是图形，在块外，照样留着）
+  const s = bg.w / 595;
+  for (const b of blocks) {
+    let black = 0, all = 0;
+    for (let y = Math.round(b.y * s); y < Math.round((b.y + b.h) * s); y++) for (let x = Math.round(b.x * s); x < Math.round((b.x + b.w) * s); x++) {
+      all++;
+      const i = y * bg.w + x;
+      if (Math.max(bg.data[3 * i], bg.data[3 * i + 1], bg.data[3 * i + 2]) < 70) black++;
+    }
+    assert(black <= 0.01 * all, `${b.name} 里的黑字抹掉了（还剩 ${black}/${all} 像素）`);
+  }
+  const exact = await pdfToDocx(pdf, { mode: "exact" });
+  assert(exact.report.scanPages?.unknown?.includes(2) && !exact.report.scanPages?.blocks, `逐行一致模式：第 2 页照旧整页保留：${JSON.stringify(exact.report.scanPages)}`);
+});
+
+await test("扫描件的线框表（scan-table-centre.pdf，2026-12-03 股东协议附表 1 股权结构）：表格的列间空白不当栏间距；表上的标题、格里的表头和数按格居中，表头两行一块、框放宽到格；公司名靠左不两端对齐；碰到横线的 g 不留在底图上", async () => {
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const pdf = await fixture("scan-table-centre.pdf");
+  const { data, report } = await pdfToDocx(pdf, { mode: "flow", scanBlocks: true });
+  assert(report.scanPages?.blocks?.includes(1), `按原位置分块：${JSON.stringify(report.scanPages)}`);
+  const zip = new ZipPackage(data);
+  const blocks = boxesOf(zip.readText("word/document.xml"), "pdf2word-block 1.");
+  assert(blocks.every((b) => b.info.col === "X"), `不分栏：${blocks.map((b) => b.info.col).join("")}`);
+  const at = (x0: number, x1: number, y0: number, y1: number) => blocks.filter((b) => b.x + b.w / 2 >= x0 && b.x + b.w / 2 <= x1 && b.y >= y0 && b.y <= y1);
+  const titles = at(150, 450, 60, 120);
+  eq(titles.length, 2, "两个标题");
+  assert(titles.every((b) => b.info.align === "center"), `标题居中：${titles.map((b) => b.info.align)}`);
+  const head = at(300, 515, 150, 160).sort((a, b) => a.x - b.x);
+  eq(head.length, 2, "表头两格各一块");
+  for (const [k, b] of head.entries()) {
+    eq(b.info.align, "center", `表头第 ${k + 2} 格居中`);
+    eq(b.info.lines, 2, `表头第 ${k + 2} 格两行是一块`);
+    assert(b.w >= [104, 94][k], `表头第 ${k + 2} 格的框放宽到格：${b.w.toFixed(1)} pt`);
+    assert(b.x >= [300, 412][k] && b.x + b.w <= [412, 515][k], `表头第 ${k + 2} 格的框不出格`);
+  }
+  const values = at(300, 515, 185, 310);
+  eq(values.length, 8, "四行的数和百分比");
+  assert(values.every((b) => b.info.align === "center"), `数居中：${values.map((b) => b.info.align)}`);
+  const names = at(80, 300, 185, 310);
+  assert(names.length >= 4 && names.every((b) => b.info.align === "left"), `公司名靠左：${names.map((b) => b.info.align)}`);
+  // 底图：表头两格里，表格线以外没有墨迹（“Percentage”的 g 抹掉了）
+  const bg = decodeGrayPng(pictureOf(zip, "pdf2word-scan 1"));
+  const s = bg.w / 595;
+  let ink = 0;
+  for (let y = Math.round(153 * s); y < Math.round(179 * s); y++) for (let x = Math.round(303 * s); x < Math.round(512 * s); x++) {
+    if (Math.abs(x - 412 * s) <= 3 * s) continue;
+    if (bg.data[y * bg.w + x] < 128) ink++;
+  }
+  assert(ink <= 12, `表头格里除了表格线没有墨迹（${ink} 像素）`);
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);
 if (failed.length) {

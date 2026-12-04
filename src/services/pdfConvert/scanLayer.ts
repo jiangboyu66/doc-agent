@@ -106,8 +106,12 @@ export interface ScanTextBlock {
   x0: number; y0: number; x1: number; y1: number;
   /** 行数、行距（相邻两行中线的距离）与估计的字号（pt） */
   lines: number; pitch: number; size: number;
-  /** 三行以上、除末行外各行右端都对齐：两端对齐；各行都居于版心（或本栏）正中、两边留白的：居中 */
+  /** 三行以上、除末行外各行右端都对齐：两端对齐；各行都居于版心（或本栏）正中、两边留白的：居中。表格的格里按格看 */
   align: "left" | "both" | "center";
+  /**
+   * 表格的格里的块（1.4.5）：放译文的框的左右边（pt），比块宽、不出格；没有时框就是块的范围。框里的原图仍在 x0–x1
+   */
+  frame?: { x0: number; x1: number };
   /** 笔画比本页正文粗出一截（竖笔的平均粗细，按字号折算后与按绝对粗细都粗出两成五以上）：粗体 */
   bold?: boolean;
   /**
@@ -144,7 +148,7 @@ const MAX_PIECES = 400;
  * 拆开一张铺满页面的灰度位图。gray：每像素 1 字节（< 128 为墨迹），行从上到下；box：位图在页面上的位置（pt，y 向下）。
  * texts：页面上的文字片段。返回 null：不是黑白线条图，或文字与墨迹的关系说不清（一部分字下有墨迹、一部分没有）。
  */
-export function splitScan(gray: Gray, box: Box, texts: TextBox[], opts: { blocks?: boolean } = {}): ScanSplit | null {
+export function splitScan(gray: Gray, box: Box, texts: TextBox[], opts: { blocks?: boolean; color?: { data: Uint8Array | Uint8ClampedArray; ch: 1 | 3 | 4 } } = {}): ScanSplit | null {
   const { w, h, data } = gray;
   const bw = box.x1 - box.x0, bh = box.y1 - box.y0;
   if (w < 200 || h < 200 || bw <= 0 || bh <= 0) return null;
@@ -516,7 +520,7 @@ export function splitScan(gray: Gray, box: Box, texts: TextBox[], opts: { blocks
     }
   }
   if (opts.blocks && (bare || separate) && looksLikeText(split, true)) {
-    const blocks = scanTextBlocks(gray, box, f, gw, label, comps, kept.filter((it) => !(it.kind === "glyph" && inText(it))), graphicBoxes, rules);
+    const blocks = scanTextBlocks(gray, box, f, gw, label, comps, kept.filter((it) => !(it.kind === "glyph" && inText(it))), graphicBoxes, rules, opts.color);
     if (blocks) split.textBlocks = blocks;
   }
   if (separate) split.separateText = true;
@@ -649,7 +653,8 @@ export function traceRules(data: ArrayLike<number>, w: number, h: number, box: B
  */
 function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint16Array,
   comps: Array<{ c0: number; r0: number; c1: number; r1: number; n: number }>,
-  kept: Array<Box & { kind: "glyph" | "graphic"; n: number; id: number }>, graphicBoxes: Box[], rules: Box[]): ScanSplit["textBlocks"] {
+  kept: Array<Box & { kind: "glyph" | "graphic"; n: number; id: number }>, graphicBoxes: Box[], rules: Box[],
+  color?: { data: Uint8Array | Uint8ClampedArray; ch: 1 | 3 | 4 }): ScanSplit["textBlocks"] {
   const { w, h, data } = gray;
   const bw = box.x1 - box.x0, bh = box.y1 - box.y0;
   const components = comps.length;
@@ -916,8 +921,37 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
     }
     if (!best || best.b - best.a < 5) return undefined;
     const g = { x0: x0 + best.a, x1: x0 + best.b };
-    const left = lines.filter((l) => l.x1 <= g.x0 + 1).length, right = lines.filter((l) => l.x0 >= g.x1 - 1).length;
-    return left >= 6 && right >= 6 ? g : undefined;
+    // 两边的行只数成行的字（三个字形以上、不矮于半个字高）：扫描下来页边的几个黑点不算一栏（2026-12-03 认购协议第 33 页：
+    // 签署栏都在右半页，左边只有一行“as of the day and year…”和页边的几个黑点，被当成两栏，这一行与上一行分在两栏、拆成两块）
+    const real = (l: Ln) => l.items.length >= 3 && l.y1 - l.y0 >= 0.5 * hMed;
+    const left = lines.filter((l) => l.x1 <= g.x0 + 1 && real(l)).length, right = lines.filter((l) => l.x0 >= g.x1 - 1 && real(l)).length;
+    if (left < 6 || right < 6) return undefined;
+    // 表格两列之间的空白不是栏间距（2026-12-03 股东协议附表 1 股权结构：最后一列“Shareholding Percentage”和四个百分比凑够
+    // 六行，被当成右栏；表上居中的标题“SHAREHOLDING STRUCTURE”按左栏算偏右、不算居中，译文贴着原标题的左端；跨在这道“栏间距”
+    // 上的表头“Number of Issued”和它下面的“Shares”分在两栏，拆成两块分开翻译）。空白里有一道竖的表格线贯穿右边各行的高度，
+    // 又有两道以上横线横穿这段空白（表格的行线），就是表格的列线，不分栏。分栏排的正文之间有竖线时，没有横线穿过栏间距
+    const rightLines = lines.filter((l) => l.x0 >= g.x1 - 1 && real(l));
+    const ya = Math.min(...rightLines.map((l) => l.y0)), yb = Math.max(...rightLines.map((l) => l.y1));
+    const c0 = Math.max(0, Math.round(((g.x0 - box.x0) / bw) * w)), c1 = Math.min(w - 1, Math.round(((g.x1 - box.x0) / bw) * w));
+    const r0 = Math.max(0, Math.round(((ya - box.y0) / bh) * h)), r1 = Math.min(h - 1, Math.round(((yb - box.y0) / bh) * h));
+    const ink = (c: number, r: number) => data[r * w + c] < 128;
+    let wall = false;
+    for (let c = c0; c <= c1 && !wall; c++) {
+      let n = 0;
+      for (let r = r0; r <= r1; r++) if (ink(c, r) || (c > 0 && ink(c - 1, r)) || (c < w - 1 && ink(c + 1, r))) n++;
+      wall = n >= 0.9 * (r1 - r0 + 1);
+    }
+    if (!wall) return g;
+    const pad = Math.round((2 * hMed / bh) * h);
+    let crossings = 0, inRule = false;
+    for (let r = Math.max(0, r0 - pad); r <= Math.min(h - 1, r1 + pad); r++) {
+      let n = 0;
+      for (let c = c0; c <= c1; c++) if (ink(c, r)) n++;
+      const across = n >= 0.9 * (c1 - c0 + 1);
+      if (across && !inRule) crossings++;
+      inRule = across;
+    }
+    return crossings >= 2 ? undefined : g;
   })();
   // 哪一栏：按栏间距的中线分；只有左右都越过中线 2 pt 以上的才算通栏。行首挂在栏外的引号、扫描略歪时，栏边的行会伸进
   // 栏间距一两点，按栏间距的边界算会被当成通栏，与本栏的其他行段分开（2026-11-27：段中间冒出只框着"“steering"的小块）
@@ -1002,6 +1036,38 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
   }
   const pagePitch = median(steps) || 2 * hMed;
 
+  // 表格的格（2026-12-03 股东协议附表 1 股权结构：表头“Number of Issued Shares”“Shareholding Percentage”和各格的数字在格里
+  // 居中，按本栏版心看不居中，译文贴着原文的左端，表头的译文一行靠左一行缩进；三行的公司名按两端对齐排，“D. E. SHAW
+  // COMPOSITE”被拉开到满格）：块的左右两边各有一道竖线，从块的上沿上方到下沿下方（多出四分之一个字高，字母的竖笔够不着）
+  // 贯穿，两道竖线之间在块的上方或下方（三个行距以内）有一道横线连着。返回两道竖线的位置（pt）
+  const cellCache = new Map<Box, { x0: number; x1: number } | null>();
+  const cellOf = (b: Box) => {
+    if (cellCache.has(b)) return cellCache.get(b)!;
+    const r0 = Math.max(0, py(b.y0 - 0.25 * hMed)), r1 = Math.min(h - 1, py(b.y1 + 0.25 * hMed)), rows = r1 - r0 + 1;
+    const wallAt = (c: number) => {
+      let miss = 0;
+      for (let r = r0; r <= r1; r++) {
+        if (dark(c, r) || dark(c - 1, r) || dark(c + 1, r)) continue;
+        if (++miss > 0.1 * rows) return false;
+      }
+      return true;
+    };
+    const reach = Math.round(0.6 * w);
+    let left = -1, right = -1;
+    for (let c = px(b.x0) - 2, k = 0; c >= 1 && k < reach; c--, k++) if (wallAt(c)) { left = c; break; }
+    for (let c = px(b.x1) + 2, k = 0; c < w - 1 && k < reach; c++, k++) if (wallAt(c)) { right = c; break; }
+    let cell: { x0: number; x1: number } | null = null;
+    if (left >= 0 && right > left) {
+      const across = (r: number) => { let n = 0; for (let c = left; c <= right; c++) if (dark(c, r)) n++; return n >= 0.9 * (right - left + 1); };
+      const span = Math.max(3, py(b.y0 + 3 * pagePitch) - py(b.y0));
+      let ruled = false;
+      for (let r = r0; r >= Math.max(0, r0 - span) && !ruled; r--) ruled = across(r);
+      for (let r = r1; r <= Math.min(h - 1, r1 + span) && !ruled; r++) ruled = across(r);
+      if (ruled) cell = { x0: box.x0 + ((left + 1) / w) * bw, x1: box.x0 + (right / w) * bw };
+    }
+    cellCache.set(b, cell);
+    return cell;
+  };
   interface Bk { lines: Ln[]; x0: number; y0: number; x1: number; y1: number }
   const blocks: Bk[] = [];
   const ruleUnder = (a: Box, b: Box) => floorBetween(a, b);
@@ -1018,9 +1084,14 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
   // 2013 among:”译成“于[____]订立：”“2013年由以下各方订立：”）。缩进 1.5 到 8 个字高；短的小标题（排不到右边）不算
   const indentedFirst = (b: Bk, p: Ln, l: Ln) => {
     const m = l.side ? margins.get(l.side) : undefined;
-    if (!m || b.lines.filter((x) => !speck(x)).length !== 1) return false;
+    if (b.lines.filter((x) => !speck(x)).length !== 1) return false;
     const indent = p.x0 - l.x0;
-    return indent >= 1.5 * hMed && indent <= 8 * hMed && Math.abs(l.x0 - m.left) <= hMed && p.x1 >= m.right - 2 * hMed && p.items.length >= 5;
+    if (indent < 1.5 * hMed || indent > 8 * hMed || p.items.length < 5) return false;
+    if (m && Math.abs(l.x0 - m.left) <= hMed && p.x1 >= m.right - 2 * hMed) return true;
+    // 本栏排满的正文行不多、量不出左右边的页（签署页：“IN WITNESS WHEREOF, each of the Parties hereto has duly executed this
+    // Agreement / as of the day and year first above written.”下面全是靠右的签署栏，2026-12-03 认购协议第 33 页）：首行很长、
+    // 没以句点收尾，下一行在它左边起头、不比它往右宽出去，也是首行缩进的一段
+    return (!m || Math.abs(l.x0 - m.left) > hMed) && p.x1 - p.x0 >= 25 * hMed && !endsWithStop(p) && l.x1 <= p.x1 + 2 * hMed;
   };
   // 行尾是句点：最右边的字形右边、落在基线上的一个小点，它正上方（字的中腰）和正下方（逗号的尾巴）都没有墨迹。冒号、
   // 分号上面还有一点，逗号、分号下面有尾巴：只看那一个点，冒号的下点被当成句点，“条件如下：”与下面缩进的 (a) 拆开翻译
@@ -1088,7 +1159,11 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
       // 中线对齐（图 9，2026-11-27）
       // 只限宽窄相近的行：居中的短标题（“RECITALS”）下面紧接着一行通栏的正文，中线也对得上，却是另一段
       const centred = Math.abs(l.x0 + l.x1 - b.x0 - b.x1) <= 2 * hMed && l.x1 - l.x0 <= 3 * (b.x1 - b.x0);
-      if ((!centred && (l.x0 < b.x0 - 2 * hMed || l.x1 > b.x1 + 2 * hMed)) || ruleUnder(p, l)) continue;
+      // 同一格里左端对齐的行照并（格里的公司名折成长短不一的三行：“NORTHWIND COMPOSITE / INVESTMENTS ASIA 8 (CAYMAN) /
+      // LIMITED”，第二行比第一行宽出去）
+      const pc = cellOf(p), lc = pc && Math.abs(l.x0 - p.x0) <= hMed ? cellOf(l) : null;
+      const sameCell = !!(pc && lc && Math.abs(pc.x0 - lc.x0) <= 2 && Math.abs(pc.x1 - lc.x1) <= 2);
+      if ((!centred && !sameCell && (l.x0 < b.x0 - 2 * hMed || l.x1 > b.x1 + 2 * hMed)) || ruleUnder(p, l)) continue;
       if (ov > bestOv) { best = b; bestOv = ov; }
     }
     if (!best) { blocks.push({ lines: [l], x0: l.x0, y0: l.y0, x1: l.x1, y1: l.y1 }); continue; }
@@ -1227,7 +1302,16 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
   }
   flush();
   // 版面位置（块的范围扩到完整字形之前定下来）：栏、第几段、页眉页脚
-  const realLines = (b: Bk) => b.lines.filter((l) => l.y1 - l.y0 >= 0.5 * hMed).length || 1;
+  // 行数：同一基线上被隔开的几段（字母碰到表格线，“Percenta｜e”）算一行
+  const realLines = (b: Bk) => {
+    const rows = b.lines.filter((l) => l.y1 - l.y0 >= 0.5 * hMed).sort((a, c) => a.y0 - c.y0);
+    let n = 0;
+    for (let k = 0; k < rows.length; k++) {
+      if (rows.slice(0, k).some((q) => Math.min(q.y1, rows[k].y1) - Math.max(q.y0, rows[k].y0) >= 0.5 * Math.min(q.y1 - q.y0, rows[k].y1 - rows[k].y0))) continue;
+      n++;
+    }
+    return n || 1;
+  };
   const place = new Map<Bk, { col: "L" | "R" | "X"; band: number }>(ordered.map((b) => [b, { col: sideB(b), band: bandOf(b) }]));
   const furnitureBands = new Set<number>();
   {
@@ -1343,6 +1427,7 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
   // 不超过三行、各行的中点都在版心（本栏）正中、两边都比版心的边缩进两个字高以上的块。版心：本栏多行正文的左右边；
   // 没有多行正文的页（封面）以页上最左的块（页脚的文件号也在左边距上）为左边，按中线对称出右边，中线取宽块（页宽六成以上）
   // 的中点，没有宽块的取页面的中线（扫描件整体偏了几个 pt，正文的中线才是准的）
+  const cellSide = new Map<Bk, "center" | "left" | "either">();
   const centred = (() => {
     const out = new Set<Bk>();
     const cols = new Map<string, Bk[]>(), groupOf = new Set<Bk>();
@@ -1369,10 +1454,37 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
         // 这一组里最宽的一行（封面最长的当事人名称）两边可能没留出两个字高，也是居中
         for (const b of group) groupOf.add(b);
       }
+      // 表格比本栏的正文宽（附表 1 的股权结构表：块都在格里，最宽的块也不到表宽）：表上居中的标题按表的左右边算
+      const cells = members.map(cellOf).filter((c): c is { x0: number; x1: number } => !!c);
+      if (cells.length) {
+        left = Math.min(left, ...cells.map((c) => c.x0)); right = Math.max(right, ...cells.map((c) => c.x1));
+        if (multi.length) mid = (left + right) / 2;
+      }
       const tol = Math.max(4, 0.6 * hLetter);
       const off = (o: Bk) => Math.abs((o.x0 + o.x1) / 2 - mid) > tol;
       for (const b of members) {
         const rows = b.lines.filter((l) => l.y1 - l.y0 >= 0.5 * hMed);
+        // 格里的块按格看：各行的中点都在格的正中，两边离竖线都有一个字高以上（靠左的格里的字贴着左边的线）。快排满一格的
+        // （表头“Number of Issued”两边只留出半个字高）看同一列别的格：有居中的、没有靠左的，也是居中
+        const own = cellOf(b);
+        if (own) {
+          const cm = (own.x0 + own.x1) / 2;
+          // 同一基线上被隔开的几段（字母碰到表格线，“Percenta｜e”）合成一行看
+          const bands: Array<{ x0: number; x1: number; y0: number; y1: number; n: number }> = [];
+          for (const l of [...rows].sort((a, c) => a.x0 - c.x0)) {
+            const o = bands.find((q) => Math.min(q.y1, l.y1) - Math.max(q.y0, l.y0) >= 0.5 * Math.min(q.y1 - q.y0, l.y1 - l.y0));
+            if (o) { o.x0 = Math.min(o.x0, l.x0); o.x1 = Math.max(o.x1, l.x1); o.n += l.items.length; }
+            else bands.push({ x0: l.x0, x1: l.x1, y0: l.y0, y1: l.y1, n: l.items.length });
+          }
+          const long = bands.filter((l) => l.n >= 3 || l.x1 - l.x0 >= 2 * hLetter);
+          const full = long.length ? long : bands;
+          if (!full.length || full.length > 4) { cellSide.set(b, "left"); continue; }
+          const mid = full.every((l) => Math.abs((l.x0 + l.x1) / 2 - cm) <= tol);
+          const roomy = b.x0 - own.x0 >= 1.2 * hLetter && own.x1 - b.x1 >= 1.2 * hLetter;
+          cellSide.set(b, mid && roomy ? "center" : mid ? "either" : "left");
+          if (mid && roomy) out.add(b);
+          continue;
+        }
         if (!rows.length || rows.length > 3 || !rows.every((l) => Math.abs((l.x0 + l.x1) / 2 - mid) <= tol)) continue;
         // 行里有大段空白的（表头一行的几格）不是居中的一行字
         if (rows.some((l) => { const xs = [...l.items].sort((a, c) => a.x0 - c.x0); return xs.some((it, i) => i > 0 && it.x0 - Math.max(...xs.slice(0, i).map((q) => q.x1)) > 3 * hLetter); })) continue;
@@ -1385,6 +1497,12 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
         out.add(b);
       }
     }
+    for (const [b, side] of cellSide) {
+      if (side !== "either") continue;
+      const own = cellOf(b)!;
+      const same = [...cellSide].filter(([o]) => o !== b && Math.abs(cellOf(o)!.x0 - own.x0) <= 2 && Math.abs(cellOf(o)!.x1 - own.x1) <= 2);
+      if (same.some(([, s]) => s === "center") && !same.some(([, s]) => s === "left")) out.add(b);
+    }
     return out;
   })();
   const stems: number[] = [], glyphCount: number[] = [];
@@ -1395,7 +1513,10 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
     const body = b.lines.filter((l) => l.items.length >= 5).sort((x, y) => centre(x) - centre(y));
     const edge = body.length ? [...body.map((l) => l.x1)].sort((x, y) => x - y)[Math.floor(0.75 * (body.length - 1))] : b.x1;
     const ends = body.slice(0, -1).filter((l) => l.x1 >= edge - Math.max(1.5, 0.3 * hMed)).length;
-    const align: ScanTextBlock["align"] = centred.has(b) ? "center" : body.length >= 3 && ends >= 0.7 * (body.length - 1) ? "both" : "left";
+    // 格里的块排满到格的右边才是两端对齐（三行的公司名，末行短，前两行的右端恰好相近，不是两端对齐）
+    const inCell = cellOf(b);
+    const full = !inCell || edge >= inCell.x1 - 1.5 * hLetter;
+    const align: ScanTextBlock["align"] = centred.has(b) ? "center" : body.length >= 3 && ends >= 0.7 * (body.length - 1) && full ? "both" : "left";
     // 四周留一点空：框正好贴着字时，换成文字后最后一个字母可能折到下一行
     const x0 = Math.max(box.x0, b.x0 - 1), y0 = Math.max(box.y0, b.y0 - 1), x1 = Math.min(box.x1, b.x1 + 1.5), y1 = Math.min(box.y1, b.y1 + 1);
     const c0 = Math.max(0, Math.floor(((x0 - box.x0) / bw) * w)), c1 = Math.min(w, Math.ceil(((x1 - box.x0) / bw) * w));
@@ -1423,7 +1544,13 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
       stems.push(runs >= 20 ? runPx / runs / perPt : 0);
       glyphCount.push(b.lines.reduce((t, l) => t + l.items.length, 0));
     }
+    // 格里的块：译文可以用到整个格宽（表头“Number of Issued / Shares”原文折成两行，框只有第一行那么宽，“已发行股份数目”放不下
+    // 一行）。居中的块两边都放到格边，靠左的只往右放；框里的原图仍按原位置、原大小
+    const pad = Math.max(1.5, Math.min(4, 0.3 * hLetter));
+    const frame = inCell && inCell.x1 - inCell.x0 > 2 * pad
+      ? { x0: Math.min(x0, align === "center" ? inCell.x0 + pad : x0), x1: Math.max(x1, inCell.x1 - pad) } : undefined;
     out.push({ x0, y0, x1, y1, lines: realLines(b), pitch: pitch > 0 ? pitch : 1.2 * size, size, align, col, band,
+      ...(frame && (frame.x0 < x0 - 0.5 || frame.x1 > x1 + 0.5) ? { frame } : {}),
       ...(underlines[k] ? { underline: underlines[k] } : {}),
       ...(furnitureBands.has(band) ? { furniture: true } : {}), png: encodePngBits(pw, ph, crop, true), pxW: pw, pxH: ph });
   }
@@ -1453,7 +1580,189 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
     const row = y * w, gr = Math.floor(y / f) * gw;
     for (let x = 0; x < w; x++) if (data[row + x] < 128 && owner[label[gr + ((x / f) | 0)]]) cleared[row + x] = 255;
   }
+  // 碰到表格线的字母：下伸的 g、p 落在格底的横线上，与整张表格线连成一个连通块（图形），不归任何一块，换成译文后留在格里
+  // （2026-12-03 股东协议附表 1：“Shareholding Percentage”的译文“持股比例”下面露出一个“g”）。在各块的行里（上下各多半个字高）
+  // 找这样的墨迹：去掉横竖都很长的线条像素后，剩下的一小团（不过 1.3 个字高）挨着线条、从行里伸出来，就是字母，一并抹掉
+  // 一块里同一基线上的几段合成一行（字母碰到表格线时，线两边的字分成了两段：“Percenta｜e”）
+  const letterRows = ordered.flatMap((b) => {
+    const bands: Ln[] = [];
+    for (const l of [...b.lines].sort((a, c) => a.x0 - c.x0)) {
+      const o = bands.find((q) => Math.min(q.y1, l.y1) - Math.max(q.y0, l.y0) >= 0.5 * Math.min(q.y1 - q.y0, l.y1 - l.y0));
+      if (o) { o.x0 = Math.min(o.x0, l.x0); o.x1 = Math.max(o.x1, l.x1); o.y0 = Math.min(o.y0, l.y0); o.y1 = Math.max(o.y1, l.y1); }
+      else bands.push({ ...l, items: [...l.items] });
+    }
+    return bands;
+  });
+  for (const p of ruleLetters(letterRows, cleared)) cleared[p] = 255;
+  if (color) {
+    // 彩色页：抹掉的是块的字形；块的范围里另外抹掉扫描的碎点（不到 1.3 pt、没归进块的小墨迹）。签名这样的大笔画不动
+    const erase = new Uint8Array(w * h), inBlock = new Uint8Array(w * h);
+    for (let i = 0; i < w * h; i++) if (data[i] < 128 && cleared[i] >= 128) erase[i] = 1;
+    const tinyCols = Math.max(1, Math.ceil(1.3 / ux)), tinyRows = Math.max(1, Math.ceil(1.3 / uy));
+    for (const b of out) {
+      const c0 = Math.max(0, px(b.x0)), c1 = Math.min(w - 1, px(b.x1)), r0 = Math.max(0, py(b.y0)), r1 = Math.min(h - 1, py(b.y1));
+      for (let r = r0; r <= r1; r++) {
+        const gr = Math.floor(r / f) * gw;
+        for (let c = c0; c <= c1; c++) {
+          const i = r * w + c;
+          inBlock[i] = 1;
+          if (erase[i] || data[i] >= 128) continue;
+          const id = label[gr + ((c / f) | 0)], cp = id ? comps[id - 1] : undefined;
+          if (!cp || (cp.c1 - cp.c0 < tinyCols && cp.r1 - cp.r0 < tinyRows)) erase[i] = 1;
+        }
+      }
+    }
+    return { blocks: out, background: colorBackground(color, data, erase, inBlock, w, h) };
+  }
   return { blocks: out, background: encodePngBits(w, h, cleared) };
+
+  function ruleLetters(rows: Ln[], now: Uint8Array): number[] {
+    const longPx = Math.max(6, Math.round((1.5 * hMed / bw) * w));
+    const isInk = (i: number) => now[i] < 128;
+    const run = (i: number, step: number, limit: number, x: number) => {
+      let n = 1;
+      for (let k = 1, j = i - step; k < limit && j >= 0 && (step !== 1 || x - k >= 0) && isInk(j); k++, j -= step) n++;
+      for (let k = 1, j = i + step; k < limit && j < w * h && (step !== 1 || x + k < w) && isInk(j); k++, j += step) n++;
+      return n;
+    };
+    const found: number[] = [];
+    const seen = new Uint8Array(w * h);
+    for (const l of rows) {
+      // 行尾碰到竖线的字母（“LIMITE｜D”）在行外：左右各多一个字高
+      const c0 = Math.max(0, px(l.x0 - hMed)), c1 = Math.min(w - 1, px(l.x1 + hMed));
+      const r0 = Math.max(0, py(l.y0 - 0.5 * hMed)), r1 = Math.min(h - 1, py(l.y1 + 0.5 * hMed));
+      const lineBottom = py(l.y1 - 0.2 * hMed);
+      const ruleAt = (i: number, x: number) => run(i, 1, longPx, x) >= longPx || run(i, w, longPx, x) >= longPx;
+      for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) {
+        const i = r * w + c;
+        if (seen[i] || !isInk(i) || ruleAt(i, c)) continue;
+        // 一团：八邻接、不越出这一行的范围、不含线条像素
+        const blob: number[] = [i];
+        seen[i] = 1;
+        let touches = false, bx0 = c, bx1 = c, by0 = r, by1 = r;
+        for (let k = 0; k < blob.length && blob.length <= 4 * longPx * longPx; k++) {
+          const q = blob[k], qx = q % w, qy = (q - qx) / w;
+          for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+            const nx = qx + dx, ny = qy + dy;
+            if ((!dx && !dy) || nx < c0 || nx > c1 || ny < r0 || ny > r1) continue;
+            const n = ny * w + nx;
+            if (!isInk(n)) continue;
+            if (ruleAt(n, nx)) { touches = true; continue; }
+            if (seen[n]) continue;
+            seen[n] = 1;
+            blob.push(n);
+            bx0 = Math.min(bx0, nx); bx1 = Math.max(bx1, nx); by0 = Math.min(by0, ny); by1 = Math.max(by1, ny);
+          }
+        }
+        const size = Math.round((1.3 * hMed / bh) * h);
+        if (bx1 - bx0 > size || by1 - by0 > size || by0 > lineBottom || blob.length < 4) continue;
+        // 挨着线条：连通块是按约 2 像素的格子连的，隔着一两个像素的字母和线条已连成一块；在这个距离内找线条像素
+        for (let y = Math.max(0, by0 - f - 1); y <= Math.min(h - 1, by1 + f + 1) && !touches; y++)
+          for (let x = Math.max(0, bx0 - f - 1); x <= Math.min(w - 1, bx1 + f + 1) && !touches; x++)
+            if (isInk(y * w + x) && ruleAt(y * w + x, x)) touches = true;
+        if (!touches) continue;
+        // 已经归了块的字形不算（它们已抹掉）；这团里没有块的字形才是表格线带着的字母
+        if (blob.some((q) => owner[label[Math.floor(Math.floor(q / w) / f) * gw + (((q % w) / f) | 0)]])) continue;
+        found.push(...blob);
+      }
+    }
+    return found;
+  }
+}
+
+/**
+ * 彩色扫描页（1.4.5）的底图：彩色原图上抹掉分了块的字形和块里的碎点（erase）。这些像素、紧挨着它们的三圈压缩毛边和
+ * 块的范围里比纸色深的浅灰（都不算红色的）
+ * 按四周没抹的像素由外向里补（压在红色印章上的黑字补成印章的红，别处补成纸色）；与纸色只差一点的像素取纸色（扫描的
+ * 噪点，图片小很多）。红色的印章、签名、别的颜色都照原样留着
+ */
+function colorBackground(color: { data: Uint8Array | Uint8ClampedArray; ch: 1 | 3 | 4 }, ink: Uint8Array | Uint8ClampedArray,
+  erase: Uint8Array, inBlock: Uint8Array, w: number, h: number): Buffer {
+  const { data, ch } = color;
+  const at = (i: number, k: number) => (ch === 1 ? data[i] : data[i * ch + k]);
+  const redness = (i: number) => (ch === 1 ? 0 : data[i * ch] - Math.max(data[i * ch + 1], data[i * ch + 2]));
+  const hist = [new Uint32Array(256), new Uint32Array(256), new Uint32Array(256)];
+  let total = 0;
+  for (let i = 0; i < w * h; i += 7) {
+    if (ink[i] < 200 || redness(i) >= 25) continue;
+    for (let k = 0; k < 3; k++) hist[k][at(i, k)]++;
+    total++;
+  }
+  const paper = hist.map((hc) => { let n = 0; for (let v = 0; v < 256; v++) { n += hc[v]; if (n >= total / 2) return v; } return 255; });
+  if (!total) paper.fill(255);
+  const paperInk = Math.round(0.299 * paper[0] + 0.587 * paper[1] + 0.114 * paper[2]);
+  // 抹掉的像素（erase），再向外三圈（JPEG 压缩在字的四周留下一圈比纸色深一点的灰边）
+  const gone = erase;
+  let ring = gone;
+  for (let pass = 0; pass < 3; pass++) {
+    const next = Uint8Array.from(ring);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      if (!ring[y * w + x]) continue;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const nx = x + dx, ny = y + dy;
+        if (nx >= 0 && nx < w && ny >= 0 && ny < h) next[ny * w + nx] = 1;
+      }
+    }
+    ring = next;
+  }
+  const out = new Uint8Array(w * h * 3);
+  const unknown = new Uint8Array(w * h);
+  let todo: number[] = [];
+  for (let i = 0; i < w * h; i++) {
+    const c0 = at(i, 0), c1 = at(i, 1), c2 = at(i, 2);
+    // 毛边、块的范围里比纸色深出一截的浅灰（印刷字的残影）也补：译文写在这里，残影会让人当成没抹干净的原文。签名的
+    // 深色笔画（灰度不到 100）不补。压在印章上的黑字留下的暗红（红通道不到 185，印章本身的红在 200 以上）同样补成印章的红
+    const near0 = ring[i] || inBlock[i];
+    const faint = near0 && ink[i] >= 100 && ink[i] < paperInk - 4 && redness(i) < 25;
+    const murky = near0 && redness(i) >= 25 && at(i, 0) < 185;
+    if (gone[i] || faint || murky) { unknown[i] = 1; todo.push(i); continue; }
+    const near = Math.max(Math.abs(c0 - paper[0]), Math.abs(c1 - paper[1]), Math.abs(c2 - paper[2])) <= 24;
+    out[3 * i] = near ? paper[0] : c0; out[3 * i + 1] = near ? paper[1] : c1; out[3 * i + 2] = near ? paper[2] : c2;
+  }
+  // 由外向里补：每一遍，四周已知的像素有三个以上的取它们的平均
+  for (let pass = 0; pass < 12 && todo.length; pass++) {
+    const fill: Array<[number, number, number, number]> = [], rest: number[] = [];
+    for (const i of todo) {
+      const x = i % w, y = (i - x) / w;
+      let n = 0, r = 0, g = 0, b = 0;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const nx = x + dx, ny = y + dy;
+        if ((!dx && !dy) || nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+        const j = ny * w + nx;
+        if (unknown[j]) continue;
+        n++; r += out[3 * j]; g += out[3 * j + 1]; b += out[3 * j + 2];
+      }
+      if (n >= 3) fill.push([i, r / n, g / n, b / n]); else rest.push(i);
+    }
+    if (!fill.length) break;
+    for (const [i, r, g, b] of fill) { out[3 * i] = Math.round(r); out[3 * i + 1] = Math.round(g); out[3 * i + 2] = Math.round(b); unknown[i] = 0; }
+    todo = rest;
+  }
+  for (const i of todo) { out[3 * i] = paper[0]; out[3 * i + 1] = paper[1]; out[3 * i + 2] = paper[2]; }
+  // 灰度的扫描（pdf.js 把 8 位灰度图也给成 RGB）写成灰度图，小三分之二
+  let gray = true;
+  for (let i = 0; i < w * h && gray; i += 3) if (Math.abs(out[3 * i] - out[3 * i + 1]) > 2 || Math.abs(out[3 * i + 1] - out[3 * i + 2]) > 2) gray = false;
+  if (gray) {
+    const one = new Uint8Array(w * h);
+    for (let i = 0; i < w * h; i++) one[i] = out[3 * i + 1];
+    return encodePng(w, h, one, 1);
+  }
+  return encodePng(w, h, out, 3);
+}
+
+/**
+ * 彩色扫描页的“印刷墨迹”灰度（1.4.5）：拆块、认字都看它。红色（印章、红色的签名）按最亮的通道算，就不是墨迹，
+ * 不拆进文字块、也不被当成附图，留在底图上；黑色、深蓝、深灰按亮度算。黑字压在红章上的地方三个通道都暗，仍是墨迹
+ */
+export function printInk(pixels: { data: Uint8Array | Uint8ClampedArray; w: number; h: number; ch: 1 | 3 | 4 }): { data: Uint8Array; w: number; h: number } {
+  const { data, w, h, ch } = pixels;
+  const out = new Uint8Array(w * h);
+  for (let i = 0, j = 0; i < w * h; i++, j += ch) {
+    if (ch === 1) { out[i] = data[j]; continue; }
+    const r = data[j], g = data[j + 1], b = data[j + 2];
+    out[i] = r - Math.max(g, b) > 50 ? Math.max(r, g, b) : Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+  }
+  return { data: out, w, h };
 }
 
 /** 成行的字形：相邻（间距不超过约一个字）且对齐的字形连成一行；数长度 ≥ 150 pt、至少 12 个字形的行，横竖都算 */
@@ -1511,4 +1820,65 @@ export function looksLikeText(sc: Pick<ScanSplit, "textLines" | "glyphCount" | "
   // 短行 4 行，附图区域 0.02、0.03）。附图区域不到页面的二十分之一、又有三行以上长行的，也是文字页
   return ((sc.wordLines ?? 0) >= 6 && (sc.figureArea ?? 1) < 0.15 && sc.glyphCount >= 100) ||
     (sc.textLines >= 3 && (sc.figureArea ?? 1) < 0.05 && sc.glyphCount >= 100);
+}
+
+/**
+ * 扫描歪了多少（1.4.5，彩色扫描页）：印刷墨迹的点按各个角度投影到纵轴上，行最“齐”的角度（各行墨迹数的平方和最大）。
+ * 正值：字行往右上方斜。不到 0.25° 的、算不出的返回 0。Series B 认购协议第 33、34 页歪了约 1.2°，一行字左右两端差出
+ * 一个字高还多，左半行和右半行连不成一行，“IN WITNESS WHEREOF …”拆成两块分开翻译
+ */
+export function skewOf(ink: { data: Uint8Array | Uint8ClampedArray; w: number; h: number }): number {
+  const { data, w, h } = ink;
+  const step = Math.max(1, Math.round(Math.max(w, h) / 1200));
+  const xs: number[] = [], ys: number[] = [];
+  for (let y = 0; y < h; y += step) for (let x = 0; x < w; x += step) if (data[y * w + x] < 128) { xs.push(x / step); ys.push(y / step); }
+  if (xs.length < 200 || xs.length > 400000) return 0;
+  const H = Math.ceil(h / step) + Math.ceil(w / step) + 2;
+  const score = (deg: number) => {
+    const t = Math.tan((deg * Math.PI) / 180), rows = new Float64Array(2 * H);
+    for (let i = 0; i < xs.length; i++) { const r = Math.round(ys[i] + xs[i] * t) + H; if (r >= 0 && r < 2 * H) rows[r]++; }
+    let s = 0;
+    for (let r = 0; r < rows.length; r++) s += rows[r] * rows[r];
+    return s;
+  };
+  let best = 0, bestScore = score(0);
+  for (let d = -4; d <= 4.0001; d += 0.1) { const v = score(d); if (v > bestScore) { best = d; bestScore = v; } }
+  const coarse = best;
+  for (let d = coarse - 0.1; d <= coarse + 0.1001; d += 0.02) { const v = score(d); if (v > bestScore) { best = d; bestScore = v; } }
+  // 比不歪时齐不了多少的不算（没有成行的字，或本来就正）
+  if (Math.abs(best) < 0.25 || bestScore < 1.05 * score(0)) return 0;
+  return best;
+}
+
+/**
+ * 按 skewOf 的角度把扫描图转正（双线性取样），图外的部分填纸色（页面四周的中位色）
+ */
+export function deskewPixels(pixels: { data: Uint8Array | Uint8ClampedArray; w: number; h: number; ch: 1 | 3 | 4 }, deg: number): { data: Uint8Array; w: number; h: number; ch: 1 | 3 | 4 } {
+  const { data, w, h, ch } = pixels;
+  const out = new Uint8Array(w * h * ch);
+  const fill: number[] = [];
+  for (let k = 0; k < ch; k++) {
+    const v: number[] = [];
+    for (let x = 0; x < w; x += 8) { v.push(data[x * ch + k], data[((h - 1) * w + x) * ch + k]); }
+    for (let y = 0; y < h; y += 8) { v.push(data[(y * w) * ch + k], data[(y * w + w - 1) * ch + k]); }
+    v.sort((a, b) => a - b);
+    fill.push(v[Math.floor(v.length / 2)] ?? 255);
+  }
+  const t = (deg * Math.PI) / 180, cos = Math.cos(t), sin = Math.sin(t), cx = (w - 1) / 2, cy = (h - 1) / 2;
+  for (let Y = 0; Y < h; Y++) {
+    for (let X = 0; X < w; X++) {
+      const u = X - cx, v = Y - cy;
+      const sx = u * cos + v * sin + cx, sy = -u * sin + v * cos + cy;
+      const o = (Y * w + X) * ch;
+      const x0 = Math.floor(sx), y0 = Math.floor(sy);
+      if (x0 < 0 || y0 < 0 || x0 >= w - 1 || y0 >= h - 1) { for (let k = 0; k < ch; k++) out[o + k] = fill[k]; continue; }
+      const fx = sx - x0, fy = sy - y0;
+      const i00 = (y0 * w + x0) * ch, i01 = i00 + ch, i10 = i00 + w * ch, i11 = i10 + ch;
+      for (let k = 0; k < ch; k++) {
+        const top = data[i00 + k] * (1 - fx) + data[i01 + k] * fx, bottom = data[i10 + k] * (1 - fx) + data[i11 + k] * fx;
+        out[o + k] = Math.round(top * (1 - fy) + bottom * fy);
+      }
+    }
+  }
+  return { data: out, w, h, ch };
 }
