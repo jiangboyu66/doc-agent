@@ -3627,6 +3627,47 @@ await test("扫描件扉页续页的页顶窄条（scan-front-strip.pdf，2026-1
   eq(headers.reduce((k, h) => k + (h.match(/<w:drawing>/g) ?? []).length, 0), 3, "页眉里只有说明书页的公开号、PCT 号");
 });
 
+await test("逐行填写的扫描表单（scan-line-form.pdf，2026-12-04 会话 652d3ac2 1988 年 1040 表第 2 页）：每一行说明各是一块、单行，起点在说明一栏，不含引导点；行号、格号、引导点后的\"▶ 11b ☐\"不与说明并在一起；分节标题紧挨着的三行一块，与下面隔开的小字注各是一块；引导点、碰着字的粗横线、虚线留在底图上；手写的\"Jan. 1,\"与\"Date\"不并", async () => {
+  const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
+  const pages = await extractPdf(await fixture("scan-line-form.pdf"), { scanBlocks: true });
+  const t = pages[0].scan?.textBlocks;
+  assert(t, "表单页拆块");
+  const blocks = t!.blocks;
+  const show = (bs: typeof blocks) => JSON.stringify(bs.map((b) => [b.x0, b.y0, b.x1, b.y1].map(Math.round)));
+  // 13 行说明的基线（生成脚本：60 pt 起每行 14 pt，第 15 行起多 12 pt，第 18 行起再多 8 pt）
+  const bases = [60, 74, 88, 102, 116, 130, 144, 170, 184, 198, 220, 234, 248];
+  for (const base of bases) {
+    const own = blocks.filter((b) => Math.abs(b.x0 - 110) <= 2 && b.y0 < base - 3 && b.y1 > base - 3);
+    eq(own.length, 1, `基线 ${base} 的说明是一块：${show(own)}`);
+    eq(own[0].lines, 1, `基线 ${base} 的说明只有一行`);
+    assert(own[0].x1 < 412, `基线 ${base} 的说明块不伸到引导点、格号栏：${show(own)}`);
+  }
+  assert(!blocks.some((b) => b.x0 >= 80 && b.x0 < 105 && b.x1 > 108), `行号不与说明并在一起：${show(blocks.filter((b) => b.x0 >= 80 && b.x0 < 105 && b.x1 > 108))}`);
+  assert(blocks.filter((b) => b.x0 >= 86 && b.x1 <= 106).length >= 10, "行号各自成块");
+  // "If someone … check here . . ▶ 11b ☐"：两个点的引导点后面另是一块
+  assert(blocks.some((b) => b.x0 > 350 && b.x0 < 380 && b.y0 < 99 && b.y1 > 99), "引导点后面的\"▶ 11b ☐\"另是一块");
+  // 分节标题
+  const side = blocks.filter((b) => b.x0 < 35 && b.x1 < 85);
+  assert(side.some((b) => b.lines === 3 && b.y0 < 56 && b.y1 > 82), `"Tax / Compu- / tation"一块三行：${show(side)}`);
+  assert(side.some((b) => b.lines === 1 && b.y0 > 158 && b.y1 < 176) && side.some((b) => b.y0 > 175 && b.y1 < 190), `"Credits"与小字注各是一块：${show(side)}`);
+  assert(side.some((b) => b.lines === 2 && b.y0 > 205 && b.y1 < 240), `"Other / Taxes"一块两行：${show(side)}`);
+  // 底图：引导点、粗横线、虚线都在
+  const g = decodeGrayPng(Buffer.from(t!.background));
+  const sx = g.w / pages[0].width, sy = g.h / pages[0].height;
+  const ink = (x0: number, y0: number, x1: number, y1: number) => {
+    let n = 0;
+    for (let y = Math.round(y0 * sy); y < Math.round(y1 * sy); y++) for (let x = Math.round(x0 * sx); x < Math.round(x1 * sx); x++) if (g.data[y * g.w + x] < 128) n++;
+    return n;
+  };
+  assert(ink(300, 57, 436, 61) > 50, "第一行的引导点留在底图上");
+  let cols = 0;
+  for (let x = 31; x < 444; x++) if (ink(x, 160.5, x + 1, 164) > 0) cols++;
+  assert(cols >= 0.95 * 413, `碰着字的粗横线留在底图上：${cols}/413 列有墨迹`);
+  assert(ink(300, 200, 440, 202) > 50, "第 17 行下的虚线留在底图上");
+  // 手写的"Jan. 1,"与印刷的"Date"各是一块
+  assert(!blocks.some((b) => b.y0 < 637 && b.y1 > 655 && b.x0 < 310 && b.x1 > 305), `"Date"与手写的"Jan. 1,"不并：${show(blocks.filter((b) => b.y1 > 630))}`);
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);
 if (failed.length) {
