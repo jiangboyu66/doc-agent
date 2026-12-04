@@ -812,15 +812,19 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
   const rowCandidates = inScribbleBefore.size === inScribble.size ? candidates : kept.filter((it) => isCandidate(it, inScribbleBefore));
   // 附图的范围：含有不像字的图形连通块（高的、实心的）的图形块；只由粘连的字组成的"图形块"不算。
   // 框里有成行文字的（表格、文本框：两行以上、每行 12 个字形以上、宽 80 pt 以上）也不算附图，字照样分块，框线留在底图上
-  // （US20040163766A1 的图 8、图 9 两张表，2026-11-27）；附图里散落的标注连不成这样的行
+  // （US20040163766A1 的图 8、图 9 两张表，2026-11-27）；附图里散落的标注连不成这样的行。
+  // 行只算顺着行读的字（readsAlong，与 splitScan 认附图区域相同）：虚线框的边、并排的一串转了向的标注不算
   const rowsIn = (g: Box) => {
     const inside = rowCandidates.filter((it) => within(it, g)).sort((a, b) => a.x0 - b.x0);
-    const rows: Array<Box & { n: number }> = [];
-    for (const it of inside) {
+    const rows: Array<Box & { n: number; m: number[] }> = [];
+    inside.forEach((it, k) => {
       const r = rows.find((q) => it.x0 - q.x1 <= Math.max(4, 1.6 * hMed) && Math.min(q.y1, it.y1) - Math.max(q.y0, it.y0) >= 0.4 * Math.min(q.y1 - q.y0, it.y1 - it.y0));
-      if (r) { r.x1 = Math.max(r.x1, it.x1); r.y0 = Math.min(r.y0, it.y0); r.y1 = Math.max(r.y1, it.y1); r.n++; } else rows.push({ x0: it.x0, y0: it.y0, x1: it.x1, y1: it.y1, n: 1 });
-    }
-    return rows.filter((r) => r.n >= 12 && r.x1 - r.x0 >= 80).length;
+      if (r) { r.x1 = Math.max(r.x1, it.x1); r.y0 = Math.min(r.y0, it.y0); r.y1 = Math.max(r.y1, it.y1); r.n++; r.m.push(k); } else rows.push({ x0: it.x0, y0: it.y0, x1: it.x1, y1: it.y1, n: 1, m: [k] });
+    });
+    const long = rows.filter((r) => r.n >= 12 && r.x1 - r.x0 >= 80);
+    if (!long.length) return 0;
+    const across = acrossGap(inside);
+    return long.filter((r) => readsAlong(inside, r.m, across)).length;
   };
   const figures = graphicBoxes.filter((g) => kept.some((it) => it.kind === "graphic" && !textLike(it) && !lined.has(it as any) && !words.has(it as any) && within(it, g)) && rowsIn(g) < 2);
   const glyphs = candidates.filter((it) => !figures.some((g) => within(it, g)));
@@ -1618,6 +1622,8 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
 
   function ruleLetters(rows: Ln[], now: Uint8Array): number[] {
     const longPx = Math.max(6, Math.round((1.5 * hMed / bw) * w));
+    // 线的粗细上限（1.2 pt，至少 3 像素）：一段线条的一小截不比它粗；同一条线上的接触点相差不过它
+    const thick = Math.max(3, Math.round((1.2 / bh) * h));
     const isInk = (i: number) => now[i] < 128;
     const run = (i: number, step: number, limit: number, x: number) => {
       let n = 1;
@@ -1626,36 +1632,58 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
       return n;
     };
     const found: number[] = [];
-    const seen = new Uint8Array(w * h);
+    // 每个像素归了哪一团（从 1 起）
+    const seen = new Int32Array(w * h);
+    let blobs = 0;
     for (const l of rows) {
       // 行尾碰到竖线的字母（“LIMITE｜D”）在行外：左右各多一个字高
       const c0 = Math.max(0, px(l.x0 - hMed)), c1 = Math.min(w - 1, px(l.x1 + hMed));
       const r0 = Math.max(0, py(l.y0 - 0.5 * hMed)), r1 = Math.min(h - 1, py(l.y1 + 0.5 * hMed));
       const lineBottom = py(l.y1 - 0.2 * hMed);
-      const ruleAt = (i: number, x: number) => run(i, 1, longPx, x) >= longPx || run(i, w, longPx, x) >= longPx;
+      // 线条像素：横的（1）、竖的（2），都不是的 0
+      const ruleAt = (i: number, x: number) => (run(i, 1, longPx, x) >= longPx ? 1 : run(i, w, longPx, x) >= longPx ? 2 : 0);
       for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) {
         const i = r * w + c;
         if (seen[i] || !isInk(i) || ruleAt(i, c)) continue;
-        // 一团：八邻接、不越出这一行的范围、不含线条像素
-        const blob: number[] = [i];
-        seen[i] = 1;
-        let touches = false, bx0 = c, bx1 = c, by0 = r, by1 = r;
-        for (let k = 0; k < blob.length && blob.length <= 4 * longPx * longPx; k++) {
+        // 一团：八邻接、不含线条像素。从这一行里的墨迹起，连着的整团都算进来（1.4.6：原来只看这一行的范围以内，
+        // 伸出这一行的线条被截成一小段，像个字母）；比字母大的（超过 1.3 个字高）不再往下找
+        const size = Math.round((1.3 * hMed / bh) * h);
+        const blob: number[] = [i], id = ++blobs;
+        seen[i] = id;
+        let touches = false, big = false, bx0 = c, bx1 = c, by0 = r, by1 = r;
+        const contacts: number[] = [];
+        for (let k = 0; k < blob.length && !big; k++) {
           const q = blob[k], qx = q % w, qy = (q - qx) / w;
-          for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+          for (let dy = -1; dy <= 1 && !big; dy++) for (let dx = -1; dx <= 1; dx++) {
             const nx = qx + dx, ny = qy + dy;
-            if ((!dx && !dy) || nx < c0 || nx > c1 || ny < r0 || ny > r1) continue;
+            if ((!dx && !dy) || nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
             const n = ny * w + nx;
             if (!isInk(n)) continue;
-            if (ruleAt(n, nx)) { touches = true; continue; }
-            if (seen[n]) continue;
-            seen[n] = 1;
+            const o = ruleAt(n, nx);
+            if (o) { touches = true; contacts.push(o === 1 ? -1 - ny : 1 + nx); continue; }
+            // 接着别的行已经看过、不是字母的一团：同一笔更长的线
+            if (seen[n]) { if (seen[n] !== id) { big = true; break; } continue; }
+            seen[n] = id;
             blob.push(n);
             bx0 = Math.min(bx0, nx); bx1 = Math.max(bx1, nx); by0 = Math.min(by0, ny); by1 = Math.max(by1, ny);
+            if (bx1 - bx0 > size || by1 - by0 > size) { big = true; break; }
           }
         }
-        const size = Math.round((1.3 * hMed / bh) * h);
-        if (bx1 - bx0 > size || by1 - by0 > size || by0 > lineBottom || blob.length < 4) continue;
+        if (big || by0 > lineBottom || blob.length < 4) continue;
+        // 线条的一段，不是字母（1.4.6）：
+        //   - 接着两条线（两条横线、两条竖线，或一横一竖）：判断框的斜边（从框的上沿到接箭头线的尖角）、圆角框的弧
+        //     （上沿到下沿）；
+        //   - 只接着一条线、却不比线粗：略斜的框线、箭头线逐行错开的一小段（横竖都不够长，不算"线条像素"）。
+        // 字母只碰到一条线，而且比线粗：下伸的 g 落在格底的横线上，D 被右边的竖线穿过。原来这些线段都当成碰到线的字母
+        // 抹掉：WO2017038541A1 第 6、10、22、31 页的流程图，判断框的斜边、"エンド"框的弧、YES 旁的箭头线在底图上断开
+        // （2026-12-04）。contacts：碰到的横线记 -1-y，竖线记 1+x
+        let hy0 = Infinity, hy1 = -Infinity, vx0 = Infinity, vx1 = -Infinity;
+        for (const v of contacts) {
+          if (v < 0) { hy0 = Math.min(hy0, -1 - v); hy1 = Math.max(hy1, -1 - v); } else { vx0 = Math.min(vx0, v - 1); vx1 = Math.max(vx1, v - 1); }
+        }
+        const lines = (hy1 < hy0 ? 0 : hy1 - hy0 > thick ? 2 : 1) + (vx1 < vx0 ? 0 : vx1 - vx0 > thick ? 2 : 1);
+        if (lines >= 2) continue;
+        if ((hy1 >= hy0 && by1 - by0 + 1 <= thick) || (vx1 >= vx0 && bx1 - bx0 + 1 <= thick)) continue;
         // 挨着线条：连通块是按约 2 像素的格子连的，隔着一两个像素的字母和线条已连成一块；在这个距离内找线条像素
         for (let y = Math.max(0, by0 - f - 1); y <= Math.min(h - 1, by1 + f + 1) && !touches; y++)
           for (let x = Math.max(0, bx0 - f - 1); x <= Math.min(w - 1, bx1 + f + 1) && !touches; x++)
@@ -1770,17 +1798,22 @@ function countLines(glyphs: Box[], minGlyphs = 12, minWidth = 150): number {
   return lineBoxes(glyphs, minGlyphs, minWidth).length;
 }
 
-/** 成行的字形的外接框（横排的；竖排的行转置回页面坐标） */
+/**
+ * 成行的字形的外接框（横排的；竖排的行转置回页面坐标）。只算顺着这一行读的字（见 readsAlong）：
+ * 虚线的一段段、并排的一串转了向的标注连成的"行"不算
+ */
 function lineBoxes(glyphs: Box[], minGlyphs = 12, minWidth = 150): Box[] {
   const n: Box[] = [];
   for (const vertical of [false, true]) {
     // 竖排时把坐标转置，按同一套逻辑数
     const g = glyphs.map((b) => (vertical ? { x0: b.y0, x1: b.y1, y0: b.x0, y1: b.x1 } : b)).sort((a, b) => a.x0 - b.x0);
     const used = new Uint8Array(g.length);
+    let across: ReturnType<typeof acrossGap> | undefined;
     for (let i = 0; i < g.length; i++) {
       if (used[i]) continue;
       used[i] = 1;
       let count = 1, x0 = g[i].x0, x1 = g[i].x1, y0 = g[i].y0, y1 = g[i].y1;
+      const members = [i];
       for (let j = i + 1; j < g.length; j++) {
         if (used[j]) continue;
         const q = g[j];
@@ -1790,14 +1823,68 @@ function lineBoxes(glyphs: Box[], minGlyphs = 12, minWidth = 150): Box[] {
         if (ov < 0.4 * Math.min(y1 - y0, q.y1 - q.y0)) continue;
         used[j] = 1;
         count++;
+        members.push(j);
         x1 = Math.max(x1, q.x1);
         // 行高不随着并进来的字无限长高（否则一行会吞掉上下行）
         if (y1 - y0 < 14) { y0 = Math.min(y0, q.y0); y1 = Math.max(y1, q.y1); }
       }
-      if (count >= minGlyphs && x1 - x0 >= minWidth && y1 - y0 <= 24) n.push(vertical ? { x0: y0, x1: y1, y0: x0, y1: x1 } : { x0, x1, y0, y1 });
+      if (count < minGlyphs || x1 - x0 < minWidth || y1 - y0 > 24) continue;
+      if (!readsAlong(g, members, (across ??= acrossGap(g)))) continue;
+      n.push(vertical ? { x0: y0, x1: y1, y0: x0, y1: x1 } : { x0, x1, y0, y1 });
     }
   }
   return n;
+}
+
+/**
+ * 连成一"行"的字形（g 里的下标，按 x0 从左到右；竖排的已转置成横排）是不是顺着这一行读的字（1.4.6）：
+ *   - 字形垂直于行的方向不到 2 pt 的（中位数）是虚线的一段段、点线，不是字；
+ *   - 三分之二以上的字形，上下（竖排时左右）紧挨着行外的另一个字形、比与同一行左右相邻的字形还近的，是并排的一串转了向的
+ *     标注：每个标注竖着写（"20−1""20−2"……），各标注的第一个字、第二个字分别连成一"行"。一行字左右的字距比上下的行距小，
+ *     字与上下行之间隔着行距。
+ * 原来这两样都算成行：WO2017038541A1 图 25–27（第 27–29 页）时间轴下并排的标注 F1T…F15T、20−1…20−15，图 6（第 8 页）
+ * 虚线框的竖边，在图形块里连成两行以上，整块被当成表格、文本框而不是附图，页面当成文字页按块拆开——转了向的标注排成横的
+ * 文本框、拆成单字，图 26 斜排的一串矩形被当成字从底图上抹掉（2026-12-04 会话 f9f23b1f）
+ */
+function readsAlong(g: Box[], members: number[], across: (i: number, row: ReadonlySet<number>) => number): boolean {
+  const thick = members.map((i) => g[i].y1 - g[i].y0).sort((a, b) => a - b);
+  if (thick[thick.length >> 1] < 2) return false;
+  const row = new Set(members);
+  let stacked = 0;
+  for (let k = 0; k < members.length; k++) {
+    const b = g[members[k]];
+    const before = k > 0 ? Math.max(0, b.x0 - g[members[k - 1]].x1) : Infinity;
+    const after = k + 1 < members.length ? Math.max(0, g[members[k + 1]].x0 - b.x1) : Infinity;
+    if (across(members[k], row) < Math.min(before, after)) stacked++;
+  }
+  return 3 * stacked < 2 * members.length;
+}
+
+/**
+ * 每个字形上下（行外）最近的字形隔多远：横向与它大半重合（不少于两者中较窄者的一半）、上下不交叠（容 0.5 pt）的字形里
+ * 最近的那个，没有的是 Infinity。按横向 8 pt 一格分桶，只看它横跨的那几格
+ */
+function acrossGap(g: Box[]): (i: number, row: ReadonlySet<number>) => number {
+  const CELL = 8;
+  const buckets = new Map<number, number[]>();
+  for (let i = 0; i < g.length; i++) {
+    for (let c = Math.floor(g[i].x0 / CELL); c <= Math.floor(g[i].x1 / CELL); c++) (buckets.get(c) ?? buckets.set(c, []).get(c)!).push(i);
+  }
+  return (i, row) => {
+    const b = g[i];
+    let best = Infinity;
+    for (let c = Math.floor(b.x0 / CELL); c <= Math.floor(b.x1 / CELL); c++) {
+      for (const j of buckets.get(c) ?? []) {
+        if (j === i || row.has(j)) continue;
+        const q = g[j];
+        if (Math.min(b.x1, q.x1) - Math.max(b.x0, q.x0) < 0.5 * Math.min(b.x1 - b.x0, q.x1 - q.x0)) continue;
+        const gap = Math.max(q.y0 - b.y1, b.y0 - q.y1);
+        if (gap < -0.5) continue;
+        best = Math.min(best, Math.max(0, gap));
+      }
+    }
+    return best;
+  };
 }
 
 /**

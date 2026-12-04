@@ -3528,6 +3528,33 @@ await test("扫描件的线框表（scan-table-centre.pdf，2026-12-03 股东协
   assert(ink <= 12, `表头格里除了表格线没有墨迹（${ink} 像素）`);
 });
 
+await test("扫描附图里转了向的小标注、虚线框（scan-drawing-labels.pdf，2026-12-04 WO2017038541A1 图 25–27、图 6）：并排的一串转向标注、虚线框的边不算成行的字，这两页是附图页、整页图保留（转向标注、帧矩形都在图上）；流程图页照旧分块，每个步骤框一块，底图上块以外的线条一点不少（判断框的斜边、END 框的弧、略斜的框线不当成碰到线的字母抹掉）", async () => {
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const pdf = await fixture("scan-drawing-labels.pdf");
+  const { data, report } = await pdfToDocx(pdf, { mode: "flow", scanBlocks: true });
+  eq(JSON.stringify(report.scanPages?.picture), "[1,2]", "时间轴图、虚线框图是附图页");
+  eq(JSON.stringify(report.scanPages?.blocks), "[3]", "只有流程图页分块");
+  const xml = new ZipPackage(data).readText("word/document.xml");
+  eq(boxesOf(xml, "pdf2word-block 1.").length + boxesOf(xml, "pdf2word-block 2.").length, 0, "附图页没有文本框");
+  const steps = boxesOf(xml, "pdf2word-block 3.").filter((b) => b.y > 160 && b.y < 490 && b.x < 295 && b.x + b.w > 295);
+  eq(steps.length, 6, "流程图的 6 个步骤框各是一块");
+  assert(steps.every((b) => b.info.lines === 1), `步骤框里的字各是一行：${steps.map((b) => b.info.lines)}`);
+  // 流程图页的底图：抹掉的墨迹都在块里（块里的字）。1.4.5 把挨着字行、接着框线的斜边、弧和略斜框线的一小段当成"碰到线的
+  // 字母"抹掉，流程图在底图上断开
+  const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
+  const sc = (await extractPdf(pdf, { scanBlocks: true }))[2].scan!, tb = sc.textBlocks!, img = sc.image;
+  const src = decodeGrayPng(img.png), bg = decodeGrayPng(tb.background);
+  const kx = src.w / (img.x1 - img.x0), ky = src.h / (img.y1 - img.y0);
+  let lost = 0;
+  for (let y = 0; y < src.h; y++) for (let x = 0; x < src.w; x++) {
+    const at = y * src.w + x;
+    if (src.data[at] >= 128 || bg.data[at] < 128) continue;
+    const px = img.x0 + x / kx, py = img.y0 + y / ky;
+    if (!tb.blocks.some((b) => px >= b.x0 - 1 && px <= b.x1 + 1 && py >= b.y0 - 1 && py <= b.y1 + 1)) lost++;
+  }
+  eq(lost, 0, "流程图页底图上块以外抹掉的墨迹（像素）");
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);
 if (failed.length) {
