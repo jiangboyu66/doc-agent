@@ -17,6 +17,7 @@ import { measureWord } from "./fonts.js";
 import { detectDropCaps, detectEquations, detectIconPaths, detectFigures, detectImageGrids, detectMaskInk, rawBase, rasterBox, removeInside, spansText, textHighlights, type Box, type MathCtx } from "./raster.js";
 import { ruleXAt, ruleYAt, type FormRule, type ScanPiece, type ScanTextBlock } from "./scanLayer.js";
 import { planDiagram, type DiagramPlan } from "./diagram.js";
+import { takeWatermark, type WatermarkPlan } from "./watermark.js";
 
 export interface Run {
   text: string;
@@ -204,6 +205,10 @@ export interface DocModel {
    * （首页页脚里收了首页的注释时不用）
    */
   lead?: { page: number; footer: boolean };
+  /**
+   * 水印（流式模式，watermark.ts）：每页重复的浅色大图形，写进页眉、按页面绝对坐标衬在文字下方（Word 组合 pdf2word-watermark）
+   */
+  watermark?: WatermarkPlan;
   /** 需要告诉用户的版面取舍（如写不进 Word 页眉页脚的内容） */
   notes?: string[];
 }
@@ -2872,6 +2877,9 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
   const rasterText: string[] = [];
   let figureCount = 0, equationCount = 0, inlineMathCount = 0, iconCount = 0;
 
+  // 水印（watermark.ts）：每页重复的浅色大图形先拿出来写进页眉，不参与下面的矢量图、关系图识别
+  const watermark = flow ? takeWatermark(pages) : undefined;
+
   // 扫描页的位图层（见 scanLayer.ts）：可编辑排版下，文字画在位图上面的页不把整页位图垫在文字下面
   const scanPlan = flow ? planScanPages(pages) : new Map<PageModel, ScanPlan>();
 
@@ -4045,6 +4053,7 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
     ...(hfOut?.front ? { front: hfOut.front } : {}),
     ...(lead !== undefined ? { lead: { page: lead, footer: !notes.length } } : {}),
     ...(furniture?.notes.length ? { notes: furniture.notes } : {}),
+    ...(watermark ? { watermark } : {}),
   };
 }
 

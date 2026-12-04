@@ -9,6 +9,7 @@ import { createZip } from "../../documents/docx/zip.js";
 import type { Block, Border, Cell, DocModel, HeaderSet, Para, Run, SectionProps, Table } from "./layout.js";
 import type { ImageBox, VectorPath } from "./extract.js";
 import type { DiagramPlan } from "./diagram.js";
+import type { WatermarkPlan } from "./watermark.js";
 
 const tw = (pt: number) => Math.round(pt * 20); // twips
 const emu = (pt: number) => Math.round(pt * 12700);
@@ -70,6 +71,16 @@ class Writer {
         this.hfParts.push({ kind, type, name: `${kind}${k}.xml`, rid: `rIdHf${k}`, paras, ...(front ? { front: true } : {}) });
       }
     };
+    // 水印写在页眉里：每一套页眉页脚（默认、首页、偶数页）都要有页眉，没有的补一个空页眉，否则那几页没有水印
+    if (m.watermark) {
+      const ensure = (heads: HeaderSet | undefined, foots: HeaderSet | undefined): HeaderSet => {
+        const h: HeaderSet = { ...(heads ?? {}) };
+        for (const t of ["default", "first", "even"] as const) if (!h[t] && (t === "default" || foots?.[t])) h[t] = [];
+        return h;
+      };
+      m.headers = ensure(m.headers, m.footers);
+      if (m.front) m.front = { ...m.front, headers: ensure(m.front.headers, m.front.footers) };
+    }
     add("header", m.headers);
     add("footer", m.footers);
     if (m.front) { add("header", m.front.headers, true); add("footer", m.front.footers, true); }
@@ -275,6 +286,25 @@ class Writer {
     );
   }
 
+  /**
+   * 水印（watermark.ts）：一个 Word 组合 pdf2word-watermark，按页面绝对坐标放在原位置、衬在文字下方（behindDoc），不参与环绕；
+   * 组合里按原绘制顺序放水印的每一条路径（颜色、透明度照原样）
+   */
+  private watermark(w: WatermarkPlan): string {
+    const id = this.drawingId++;
+    const x = emu(w.x0), y = emu(w.y0), cx = Math.max(1, emu(w.x1 - w.x0)), cy = Math.max(1, emu(w.y1 - w.y0));
+    return (
+      `<w:r><w:rPr><w:noProof/></w:rPr><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="${251640000 + id}" behindDoc="1" locked="1" layoutInCell="1" allowOverlap="1">` +
+      `<wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="page"><wp:posOffset>${x}</wp:posOffset></wp:positionH>` +
+      `<wp:positionV relativeFrom="page"><wp:posOffset>${y}</wp:posOffset></wp:positionV>` +
+      `<wp:extent cx="${cx}" cy="${cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/>` +
+      `<wp:docPr id="${id}" name="pdf2word-watermark" descr="${escAttr(`水印（原文第 ${w.pages.join("、")} 页）`)}"/><wp:cNvGraphicFramePr/>` +
+      `<a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"><wpg:wgp><wpg:cNvGrpSpPr/>` +
+      `<wpg:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/><a:chOff x="${x}" y="${y}"/><a:chExt cx="${cx}" cy="${cy}"/></a:xfrm></wpg:grpSpPr>` +
+      `${w.shapes.map((v) => this.vectorShape(v)).join("")}</wpg:wgp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>`
+    );
+  }
+
   /** 组合里的一条矢量路径：自定义几何，坐标相对图形左上角（EMU） */
   private vectorShape(v: VectorPath): string {
     const id = this.drawingId++;
@@ -464,9 +494,16 @@ class Writer {
     const tag = h.kind === "header" ? "hdr" : "ftr";
     const empty: Para = { kind: "p", runs: [], align: "left", indLeft: 0, indRight: 0, firstLine: 0, spaceBefore: 0, lineHeight: 1, tabs: [], tiny: true, size: 1 };
     this.relPart = (h as any).name ?? "document.xml";
-    const body = (h.paras.length ? h.paras : [empty]).map((p) => this.para({ ...p, inlineImages: undefined, floats: undefined, textBoxes: undefined, shapes: undefined })).join("");
+    let body = (h.paras.length ? h.paras : [empty]).map((p) => this.para({ ...p, inlineImages: undefined, floats: undefined, textBoxes: undefined, shapes: undefined })).join("");
     this.relPart = "document.xml";
-    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<w:${tag} ${NS}>${body}</w:${tag}>`;
+    // 水印：页眉开头单独一个 1pt 高、没有文字的段落（页眉的文字段落要翻译、回写，水印不跟着它们走）
+    const mark = h.kind === "header" && this.m.watermark ? this.watermark(this.m.watermark) : "";
+    if (mark) {
+      const holder = this.para(empty);
+      const at = holder.lastIndexOf("</w:p>");
+      body = holder.slice(0, at) + mark + holder.slice(at) + (h.paras.length ? body : "");
+    }
+    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<w:${tag} ${NS}${mark ? NS_WPG : ""}>${body}</w:${tag}>`;
   }
 
   package(title: string): Buffer {

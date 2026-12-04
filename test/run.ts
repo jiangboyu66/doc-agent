@@ -3580,6 +3580,34 @@ await test("识别文字层上的日文专利（scan-ocr-patent.pdf，2026-12-04
   eq(paras.filter((x) => /^(\[0286\])?\(1[01]\)$/.test(x)).length, 2, "構成的编号 (10)(11) 仍各自成段");
 });
 
+await test("水印（watermark-confidential.pdf，2026-12-04 会话 c33c9324 SONGS 保密协议）：每页同一位置、浅灰半透明、以字形轮廓画出的斜放 CONFIDENTIAL 写进页眉，衬在文字下方、按页面绝对坐标，每页都有；压在正文上的页不再当零散图形丢掉，字少的末页不再连同下面的文件编号渲染成正文里的图片", async () => {
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const { data, report } = await pdfToDocx(await fixture("watermark-confidential.pdf"), { mode: "flow" });
+  eq(report.textCoverage, 1, `文字完整性，缺失：${report.missing}`);
+  eq(report.figures, 0, "水印不是矢量图");
+  eq((report as unknown as { vectorShapes?: number }).vectorShapes ?? 0, 0, "没有未能转换的矢量图形");
+  assert(!report.notes.some((n) => /矢量/.test(n)), `说明里不提矢量图形：${report.notes.join(" / ")}`);
+  const pkg = new ZipPackage(data);
+  const doc = pkg.readText("word/document.xml");
+  assert(!doc.includes("<w:drawing>"), "正文里没有图片、图形");
+  const paras = (doc.match(/<w:p [^>]*>[\s\S]*?<\/w:p>/g) ?? []).map((p) => p.replace(/<[^>]+>/g, "").trim());
+  assert(paras.includes("120939/95500.4"), "文件编号是正文里的一段");
+  // 每一节引用的每个页眉里都有水印（首页不同时首页页眉也有）
+  const rels = pkg.readText("word/_rels/document.xml.rels");
+  const refs = [...doc.matchAll(/<w:headerReference w:type="(\w+)" r:id="(\w+)"\/>/g)];
+  assert(refs.length > 0, "有页眉");
+  for (const [, type, rid] of refs) {
+    const target = rels.match(new RegExp(`Id="${rid}"[^>]*Target="([^"]+)"`))?.[1];
+    const hdr = pkg.readText(`word/${target}`);
+    const mark = hdr.match(/<wp:anchor [^>]*>[\s\S]*?name="pdf2word-watermark"[\s\S]*?<\/wp:anchor>/)?.[0];
+    assert(mark, `${type} 页眉里有水印`);
+    assert(/behindDoc="1"/.test(mark!) && /relativeFrom="page"/.test(mark!) && /<wp:wrapNone\/>/.test(mark!), "衬在文字下方、按页面定位、不环绕");
+    eq((mark!.match(/<wps:wsp>/g) ?? []).length, "CONFIDENTIAL".length, "每个字一条路径");
+    assert(/<a:srgbClr val="C0C0C0"><a:alpha val="50\d{3}"\/>/.test(mark!), "浅灰、半透明照原样");
+    assert(hdr.includes('xmlns:wpg='), "页眉声明了组合的命名空间");
+  }
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);
 if (failed.length) {

@@ -54,6 +54,9 @@
  *       放宽（不越过方框，到相邻标签只占一半空白），对齐方式照原文。职务、证据引用这类样式不同的行各成一段，折行的一句是一段。
  *       wps:cNvPr descr 是一行 JSON：{"diagram":true,"in":"node"|"free","align":"left"|"center"|"right","lines"}。
  *       文字底色（紧贴文字的填色矩形）写成字符底纹，跟着字走。
+ *   - 水印（1.4.8 起，只用于 flow；没有时不出现，报告不变）：每页同一位置的浅色大图形（以轮廓画出的 CONFIDENTIAL、DRAFT 等）
+ *     写进每一个页眉，是一个衬在文字下方（behindDoc）、以页面绝对坐标定位的 Word 组合，名为 pdf2word-watermark，descr 写明
+ *     出现在原文哪几页；组合里是原样的自定义几何图形（颜色、透明度保留），没有文字、没有图片。调用方原样保留，不必翻译。
  */
 
 import fs from "node:fs";
