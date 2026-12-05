@@ -3742,6 +3742,35 @@ await test("扫描表单的第 34 行、签名栏（scan-line-form-2.pdf，2026-
   assert(n > 20, `碰着竖线的手写笔画留在底图上：${n} 个像素`);
 });
 
+await test("扫描表单的格号、签名栏的标签（scan-line-form-3.pdf，2026-12-05 会话 ca0c2a1f 1988 年 1040 表第 2 页）：坐在行线上的\"9\"进了格号\"49\"的块图；\"Date\"不与上面手写的日期并块，手写的日期补全成一块；手写的一笔碰着\"P\"的标签整行一块、记 touched；后面紧贴手写邮编的\"ZIP code\"不记", async () => {
+  const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
+  const pages = await extractPdf(await fixture("scan-line-form-3.pdf"), { scanBlocks: true });
+  const t = pages[0].scan?.textBlocks;
+  assert(t, "表单页拆块");
+  const blocks = t!.blocks;
+  const show = (bs: typeof blocks) => JSON.stringify(bs.map((b) => [b.x0, b.y0, b.x1, b.y1, b.lines, b.size].map((v) => Math.round(v * 10) / 10).concat(b.touched ? ["touched"] as any : [])));
+  // 生成脚本：第 49 行基线 200，"4"从 452 起、略高，"9"坐在 200.2 的行线上
+  const row49 = blocks.filter((b) => b.x0 > 450 && b.x0 < 454 && b.y0 < 197 && b.y1 > 197);
+  assert(row49.length === 1 && row49[0].x1 > 462, `"49"一块，块伸到"9"的右边：${show(row49)}`);
+  // 块图里有"9"：块图右半边有墨迹
+  const g = decodeGrayPng(row49[0].png);
+  let right = 0;
+  for (let y = 0; y < g.h; y++) for (let x = Math.floor(g.w * 0.55); x < g.w; x++) if (g.data[y * g.w + x] < 128) right++;
+  assert(right > 30, `块图右半边（"9"）有 ${right} 个墨迹像素`);
+  // "Date"（基线 318.2）自成一块，不与手写的"Jan. 1,"（基线 313）并块
+  const date = blocks.filter((b) => b.x0 > 318 && b.x1 < 342 && b.y0 > 305 && b.y1 < 320);
+  assert(date.length === 1, `"Date"自成一块：${show(blocks.filter((b) => b.y0 > 290 && b.y1 < 325))}`);
+  // 手写的"Jan. 1,"（320 起，到 376）原来分成"Jan."与"1,"两块：顺着行补全成一块，记 touched（块图是框里全部的墨迹）
+  const hand = blocks.filter((b) => b.y0 < 300 && b.y1 > 310 && b.x1 > 318 && b.x0 < 376);
+  assert(hand.length === 1 && hand[0].touched && hand[0].x0 < 317 && hand[0].x1 > 374, `手写的日期一块、记 touched：${show(hand)}`);
+  // "Preparer's social security no."（460 起，基线 352）：手写的一笔与"P"连成一团，标签整行一块，记 touched
+  const label = blocks.filter((b) => b.y0 < 349 && b.y1 > 349 && b.x1 > 540);
+  assert(label.length === 1 && label[0].touched && label[0].x0 < 461, `标签整行一块、记 touched：${show(label)}`);
+  // "ZIP code"（410 起，基线 376）：后面紧贴着手写的"5"，标签本身完整，照常换成译文
+  const zip = blocks.filter((b) => b.x0 > 405 && b.x0 < 412 && b.y0 < 373 && b.y1 > 373);
+  assert(zip.length === 1 && !zip[0].touched && zip[0].x1 < 442, `"ZIP code"一块、不记 touched：${show(zip)}`);
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);
 if (failed.length) {
