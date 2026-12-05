@@ -128,10 +128,11 @@ export interface ScanTextBlock {
   band: number;
   furniture?: boolean;
   /**
-   * 表单页（1.4.13）：碰着手写、签名的印刷标签（标签的几个字母与压在上面的笔画连成一团，从底图上分不开），或顺着行补全了
-   * 的手写。块图是框里全部的墨迹，与原件一样（手写的块不带框里印刷块的字）；调用方保留块图，不换成译文，译文另外注出
+   * 表单页（1.4.13；1.4.14 起分两种）："label" 碰着手写、签名的印刷标签（标签的几个字母与压在上面的笔画连成一团，从底图上
+   * 分不开），框只含标签印刷的行，块图是框里全部的墨迹：调用方把框里底图的墨迹去掉（线条留下），译文写在原处；"hand" 顺着
+   * 行补全了的手写，块图是框里全部的墨迹（不带印刷块的字、标签框里的墨迹）：调用方保留块图，读得出的词另注
    */
-  touched?: boolean;
+  touched?: "label" | "hand";
   png: Buffer; pxW: number; pxH: number;
 }
 
@@ -1088,6 +1089,9 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
   // “in the presence of:”两行连同签名在一个图形框里，签名的 H、X 不再算字以后这一框只剩一行够长的字，整框被当成附图，
   // 两行印刷字也留在了底图上
   const inScribbleBefore = new Set(inScribble);
+  // 签名压着的标签里漏出来的印刷字形（见下）：不进分行、分块（进了会把同一行远处的标签连成一行，并进上面的段落），碰着手写的
+  // 标签那里单独成块
+  const rescued: typeof glyphList = [];
   // 签名旁的三种情形（2026-12-01 复核案例 10 成品，第 24 页）：
   // - 手写的大写字母、断开的一笔（“Huang Xiaojing”的 H、X、i）不在笔画的外接框里，大小又像字形，排进了左边
   //   “in the presence of:”那一块：块换成译文时连同这几笔一起抹掉，成品里签名缺了 H 和 Xi。比字高得多（1.6 个字高以上）、
@@ -1134,6 +1138,49 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
       const box = { x0: Math.min(...row.map((g) => g.x0)), y0: Math.min(...row.map((g) => g.y0)), x1: Math.max(...row.map((g) => g.x1)), y1: Math.max(...row.map((g) => g.y1)) };
       if (scribbles.some((sc) => near(box, sc, 0.5 * hLetter) && box.y0 >= (sc.y0 + sc.y1) / 2 &&
         Math.min(box.y1, sc.y1) - Math.max(box.y0, sc.y0) >= 0.5 * (box.y1 - box.y0))) for (const g of row) inScribble.add(g);
+    }
+    // 签名压着的一行印刷标签里漏出来的一个字形（1.4.14，表单页）：1988 年 1040 表第 2 页签名栏的"Your signature"只有一个
+    // 字母没与签名连成一团，又挨着签名的大字算进了签名，整行标签没有一块，译文里原样是英文（2026-12-06 会话 f78a422c）。
+    // 字高像印刷字（0.6–1.15 个字高，宽不过一个半字高）、所在一行左右连着三个字高以上像字母的墨迹（与行相交的竖向墨迹段伸出
+    // 行外的不过行内的 0.35；压过去的签名笔画窄，跳过半个字高以内的）、字母间留着空（平均每一个半字高至少一处：连笔的手写
+    // 少有空）的，记下来，后面单独成一块，按碰着手写的标签补全整行
+    if (formPage) {
+      const longRun = Math.max(6, Math.round((1.5 * hMed / bw) * w)), hPx = Math.max(1, Math.round((hLetter / bw) * w));
+      const ink = (x: number, y: number) => x >= 0 && x < w && y >= 0 && y < h && data[y * w + x] < 128;
+      const col = (x: number, t: number, bt: number): [number, number] => {
+        let a = 0, o = 0;
+        for (let y = t; y <= bt; y++) {
+          if (!ink(x, y) || (y > t && ink(x, y - 1))) continue;
+          let y0 = y, y1 = y;
+          while (ink(x, y0 - 1)) y0--;
+          while (ink(x, y1 + 1)) y1++;
+          if (y1 - y0 + 1 < longRun) { a += Math.min(y1, bt) - Math.max(y0, t) + 1; o += Math.max(0, t - y0) + Math.max(0, y1 - bt); }
+          y = y1;
+        }
+        return [a, o];
+      };
+      for (const g of glyphList) {
+        if (!inScribble.has(g) || printed.has(g)) continue;
+        const hg = g.y1 - g.y0;
+        if (hg < 0.6 * hLetter || hg > 1.15 * hLetter || g.x1 - g.x0 > 1.5 * hLetter) continue;
+        const t = py(g.y0), bt = py(g.y1);
+        let from = px(g.x0), to = px(g.x1), gaps = 0;
+        for (const side of [-1, 1]) {
+          let x = side > 0 ? px(g.x1) : px(g.x0), blank = 0, tall = 0;
+          for (let n = 1; n <= 40 * hPx; n++) {
+            x += side;
+            if (x < 0 || x >= w) break;
+            const [a, o] = col(x, t, bt);
+            if (!a) { if (++blank >= 0.6 * hPx) break; continue; }
+            if (o > 0.35 * a) { if (++tall >= 0.5 * hPx) break; continue; }
+            if (blank > 0) gaps++;
+            blank = 0; tall = 0;
+            if (side > 0) to = x; else from = x;
+          }
+        }
+        const extent = ((to - from + 1) / w) * bw;
+        if (extent >= 3 * hLetter && gaps >= extent / (1.5 * hLetter)) rescued.push(g);
+      }
     }
   }
   const isCandidate = (it: (typeof kept)[number], swallowed: Set<unknown>) =>
@@ -1952,10 +1999,23 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
   // 这些墨迹不是线条（横竖都不够长），而且是字母：与行相交的竖向墨迹段伸出行外的不过行内的四分之一。"ZIP code"后面紧贴着
   // 手写的"5"（比印刷字高一倍，伸出行外的比行内的多），标签本身完整，照常换成译文。
   // 这样的行从行端顺着行往外找，到空出六成字高以上、到竖线、到连着半个字高以上的手写字（墨迹段大半伸出行外）为止；范围里
-  // 同一行的印刷块（"Spouse's"一行的三块）并进来，上下紧挨、左右重叠的这样的块（"Check if"与"self-employed"）并成一块。
-  // 这一块记 touched：块图是框里全部的墨迹（标签连同压在上面的笔画，与原件一样），调用方保留块图、译文另注
+  // 同一行的印刷块（"Spouse's"一行的三块）在这几行上的字并成一块标签，上下紧挨、左右重叠的标签（"Check if"与
+  // "self-employed"）并成一块。标签记 touched "label"（1.4.14；1.4.13 是 true，调用方保留块图、译文另注，标签英文留在页上，
+  // 会话 f78a422c）：调用方去掉框里底图的墨迹、译文写在原处；"Your signature"整个与签名连成一团、连块都不是，先单独救出来（rescued）
   const touchedBlocks = new Set<Bk>();
+  // 标签（印刷字）还是手写（1.4.14）：调用方把标签的译文写在原处（底图上这一块框里的墨迹由它去掉），手写保留块图
+  const touchedKind = new Map<Bk, "label" | "hand">();
+  // 救出来的字（"Your signature"与签名连成一团的那个字形）先各是一块，只作找标签的种子：成了标签的，标签按阅读顺序插回原处；
+  // 没成标签的不出块，照旧留在底图上
+  const rescuedBks = new Set<Bk>();
   if (formPage) {
+    for (const g of rescued) {
+      if (owner[g.id]) continue;
+      const b: Bk = { lines: [{ x0: g.x0, y0: g.y0, x1: g.x1, y1: g.y1, items: [g] }], x0: g.x0, y0: g.y0, x1: g.x1, y1: g.y1 };
+      ordered.push(b); underlines.push(undefined); owner[g.id] = ordered.length;
+      place.set(b, { col: sideB(b), band: bandOf(b) });
+      rescuedBks.add(b);
+    }
     const graphicOf = new Uint8Array(components + 1);
     for (const it of kept) if (it.kind === "graphic") graphicOf[it.id] = 1;
     const longPx = Math.max(6, Math.round((1.5 * hMed / bw) * w));
@@ -1988,19 +2048,20 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
       }
       return [a, o];
     };
-    const seeds: Array<{ b: Bk; x0: number; x1: number }> = [];
+    const seeds: Array<{ b: Bk; x0: number; x1: number; rows: Ln[] }> = [];
     for (const b of ordered) {
       if (!plainText(b)) continue;
       let ext: { x0: number; x1: number } | undefined;
+      const hits: Ln[] = [];
       for (const l of b.lines) {
         // 印刷字的一行：字高（不算碎点）的中位数不过一个字高的一成以上。手写"LEON, NC"的逗号（8.2 pt）单独成了一块，挨着手写
         // 的"NC"，不是标签
         const real = l.items.map((it) => it.y1 - it.y0).filter((v) => v >= 0.5 * hMed);
         if (l.y1 - l.y0 < 0.5 * hMed || !real.length || median(real) > 1.1 * hLetter) continue;
-        const t = py(l.y0), bt = py(l.y1);
-        for (const side of [-1, 1]) {
+        const t = py(l.y0), bt = py(l.y1), bandH = bt - t + 1;
+        // 行端外挨着标签的字母（行端外：半个字高以内起、一个半字高以内的非线条墨迹，属于外来的图形连通块）
+        const touches = (side: number) => {
           const edge = side > 0 ? px(l.x1) : px(l.x0);
-          // 行端外：半个字高以内起、一个半字高以内的非线条墨迹，属于外来的图形连通块
           let count = 0, near = false;
           for (let n = 1; n <= Math.round(1.5 * hPx); n++) {
             const x = edge + side * n;
@@ -2010,32 +2071,63 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
               if (n <= 0.5 * hPx) near = true;
             }
           }
-          if (!near || count < 0.15 * (bt - t + 1) * hPx) continue;
+          if (!near || count < 0.15 * bandH * hPx) return false;
           // 挨着的是标签的字母，不是手写的字：与行相交的竖向墨迹段伸出行外的不过行内的四分之一。"ZIP code"后面紧贴着手写的
           // "5"（比印刷字高一倍），标签本身是完整的，照常换成译文
           let inBand = 0, outBand = 0;
           for (let n = 1; n <= Math.round(1.5 * hPx); n++) { const [a, o] = column(edge + side * n, t, bt); inBand += a; outBand += o; }
-          if (outBand > 0.25 * inBand) continue;
-          // 顺着行往外：到空出六成字高、竖线（这一列行里的墨迹都是线条，占行高八成以上）为止
-          let x = edge, last = edge, blank = 0, tall = 0;
+          return outBand <= 0.25 * inBand;
+        };
+        // 顺着行往外：到空出六成字高、竖线（这一列行里的墨迹都是线条，占行高八成以上）为止。按字母间的空分段，一段里要有
+        // 一笔竖着占行高四成五以上（字母的竖画；窄的标点除外）：签名横着扫过这一行的弧线（"Your signature"右边"Endicott C. Ellis"
+        // 的"C"、"E"的上沿）只是薄薄一道，不是字母，标签到此为止（1.4.14；1.4.13 一路走到"Date""Your occupation"）
+        const walk = (side: number, from: number) => {
+          let x = from, last = from, blank = 0, tall = 0, segOpen = false, segMax = 0, segFrom = from, segLast = from;
           for (let n = 1; n <= 40 * hPx; n++) {
-            x = edge + side * n;
+            x = from + side * n;
             if (x < 0 || x >= w) break;
             let ink = 0, rule = 0;
             for (let y = t; y <= bt; y++) if (inkAt(x, y)) { if (ruleAt(x, y)) rule++; else ink++; }
-            if (!ink && rule >= 0.8 * (bt - t + 1)) break;
-            if (!ink) { if (++blank >= 0.6 * hPx) break; continue; }
+            if (!ink && rule >= 0.8 * bandH) break;
+            if (!ink) {
+              if (segOpen) {
+                segOpen = false;
+                // 窄的一段（撇号、逗号、句点、连字符，不到三成半字高宽）不看竖画，接着往外找；后面有字母才算进来
+                if (segMax >= 0.45 * bandH) last = segLast;
+                else if (Math.abs(segLast - segFrom) + 1 > 0.35 * hPx) break;
+              }
+              if (++blank >= 0.6 * hPx) break;
+              continue;
+            }
             // 手写的字（墨迹段大半伸出行外）连着半个字高以上：标签到此为止。压过标签的一笔窄，不算
             const [a, o] = column(x, t, bt);
             if (o > 0.5 * a) { if (++tall >= 0.5 * hPx) break; continue; }
-            blank = 0; tall = 0; last = x;
+            if (!segOpen) { segOpen = true; segMax = 0; segFrom = x; }
+            segMax = Math.max(segMax, a); segLast = x; blank = 0; tall = 0;
           }
-          const at = box.x0 + ((side > 0 ? last + 1 : last) / w) * bw;
-          ext = ext ?? { x0: b.x0, x1: b.x1 };
-          if (side > 0) ext.x1 = Math.max(ext.x1, at); else ext.x0 = Math.min(ext.x0, at);
+          if (segOpen && segMax >= 0.45 * bandH) last = segLast;
+          return box.x0 + ((side > 0 ? last + 1 : last) / w) * bw;
+        };
+        // 只取行端这一段（字间空不过一个半字高的那几个字）：表单的一行可以连着隔得很远的几个标签（"Your signature"
+        // "Date""Your occupation"成了一行）
+        const its = [...l.items].sort((a, c) => a.x0 - c.x0);
+        let leftEnd = its[0].x1, rightStart = its[its.length - 1].x0;
+        for (let k = 1; k < its.length && its[k].x0 - its[k - 1].x1 <= 1.5 * hLetter; k++) leftEnd = its[k].x1;
+        for (let k = its.length - 2; k >= 0 && its[k + 1].x0 - its[k].x1 <= 1.5 * hLetter; k--) rightStart = its[k].x0;
+        const whole = leftEnd >= l.x1 - 0.01;
+        for (const side of [-1, 1]) {
+          if (!touches(side)) continue;
+          // 碰着的这一端往外找；行只这一段时另一端也往外找（"Your signature"只漏出一个字母，右边"ture"连着签名"Endicott"
+          // 的"t"，那一端看不出是字母）
+          let x0 = side > 0 ? rightStart : l.x0, x1 = side > 0 ? l.x1 : leftEnd;
+          if (side > 0) x1 = Math.max(x1, walk(1, px(l.x1))); else x0 = Math.min(x0, walk(-1, px(l.x0)));
+          if (whole) { if (side > 0) x0 = Math.min(x0, walk(-1, px(l.x0))); else x1 = Math.max(x1, walk(1, px(l.x1))); }
+          ext = ext ?? { x0, x1 };
+          ext.x0 = Math.min(ext.x0, x0); ext.x1 = Math.max(ext.x1, x1);
+          if (!hits.includes(l)) hits.push(l);
         }
       }
-      if (ext) seeds.push({ b, ...ext });
+      if (ext) seeds.push({ b, ...ext, rows: hits });
     }
     // 手写的块（表单页上不是印刷字的块：填的日期、职业、事务所的名称地址）：块只收了归块的字形，同一行手写的其余笔画（连成
     // 大团的、认作签名笔画的）留在底图上，块图里只有半个词——配偶职业"insurance salesman"只有"r"成块，纳税人的职业分在
@@ -2079,49 +2171,122 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
       }
       if (ext.x0 < b.x0 - 0.5 * hLetter || ext.x1 > b.x1 + 0.5 * hLetter) handSeeds.push({ b, ...ext });
     }
-    // 范围里同一行的印刷块（手写的块：同一行的手写块）并进来；上下紧挨、左右重叠的标签并成一块
-    const gone = new Set<Bk>();
-    const labelSeeds = new Set(seeds.map((q) => q.b));
-    for (const s of [...seeds, ...handSeeds]) {
-      if (gone.has(s.b)) continue;
-      const b = s.b, hand = !labelSeeds.has(b);
-      for (const o of ordered) {
-        if (o === b || gone.has(o) || plainText(o) === hand || touchedBlocks.has(o)) continue;
-        const sameRow = b.lines.some((l) => o.lines.some((m) => Math.min(l.y1, m.y1) - Math.max(l.y0, m.y0) >= 0.5 * Math.min(l.y1 - l.y0, m.y1 - m.y0)));
-        if (!sameRow || o.x1 < s.x0 - 0.5 || o.x0 > s.x1 + 0.5) continue;
-        b.lines.push(...o.lines); gone.add(o);
-        const sib = (hand ? handSeeds : seeds).find((q) => q.b === o);
-        if (sib) { s.x0 = Math.min(s.x0, sib.x0); s.x1 = Math.max(s.x1, sib.x1); }
-        b.y0 = Math.min(b.y0, o.y0); b.y1 = Math.max(b.y1, o.y1);
+    // 归属先按块记：下面要拆块、并块，最后再换回下标
+    const ownerBk: Array<Bk | undefined> = new Array(components + 1);
+    for (let id = 1; id <= components; id++) if (owner[id]) ownerBk[id] = ordered[owner[id] - 1];
+    const underOf = new Map(ordered.map((b, k) => [b, underlines[k]] as const));
+    const onRow = (l: Box, m: Box) => Math.min(l.y1, m.y1) - Math.max(l.y0, m.y0) >= 0.5 * Math.min(l.y1 - l.y0, m.y1 - m.y0);
+    const refit = (b: Bk) => {
+      b.x0 = Math.min(...b.lines.map((l) => l.x0)); b.x1 = Math.max(...b.lines.map((l) => l.x1));
+      b.y0 = Math.min(...b.lines.map((l) => l.y0)); b.y1 = Math.max(...b.lines.map((l) => l.y1));
+    };
+    const gone = new Set<Bk>(), after = new Map<Bk, Bk[]>();
+    const labelSeeds = new Set<Bk>();
+    // 标签（1.4.14）：只取碰着手写的那几行上、标签左右范围里的字——种子块和范围里的印刷块在这几行上的字，成一块新的标签块。
+    // 这些块别的字照旧是原来的块。声明一段的末行就是"Your signature"那一行：整段并进标签块的话，调用方去掉框里的墨迹时
+    // 连签名的上半截一起去掉了；同一行远处的"Date""Your occupation"也照旧各是一块
+    for (const sd of seeds) {
+      const moved: Array<{ from: Ln; items: Ln["items"] }> = [];
+      let x0 = sd.x0, x1 = sd.x1;
+      for (let grew = true; grew;) {
+        grew = false;
+        for (const o of [sd.b, ...ordered]) {
+          if (gone.has(o) || !plainText(o) || touchedBlocks.has(o)) continue;
+          for (const m of o.lines) {
+            if (!sd.rows.some((r) => onRow(r, m))) continue;
+            const take = m.items.filter((it) => (it.x0 + it.x1) / 2 >= x0 - 0.5 && (it.x0 + it.x1) / 2 <= x1 + 0.5);
+            if (!take.length) continue;
+            moved.push({ from: m, items: take });
+            m.items = m.items.filter((it) => !take.includes(it));
+            const sib = seeds.find((q) => q !== sd && q.b === o);
+            if (sib && (sib.x0 < x0 || sib.x1 > x1)) { x0 = Math.min(x0, sib.x0); x1 = Math.max(x1, sib.x1); grew = true; }
+          }
+          const left = o.lines.filter((m) => m.items.length);
+          if (left.length !== o.lines.length) {
+            for (const m of left) Object.assign(m, { x0: Math.min(...m.items.map((it) => it.x0)), x1: Math.max(...m.items.map((it) => it.x1)),
+              y0: Math.min(...m.items.map((it) => it.y0)), y1: Math.max(...m.items.map((it) => it.y1)) });
+            if (left.length) { o.lines = left; refit(o); } else gone.add(o);
+          } else if (o.lines.some((m) => moved.some((mv) => mv.from === m))) {
+            for (const m of o.lines) Object.assign(m, { x0: Math.min(...m.items.map((it) => it.x0)), x1: Math.max(...m.items.map((it) => it.x1)),
+              y0: Math.min(...m.items.map((it) => it.y0)), y1: Math.max(...m.items.map((it) => it.y1)) });
+            refit(o);
+          }
+        }
       }
-      b.x0 = Math.min(b.x0, s.x0); b.x1 = Math.max(b.x1, s.x1);
-      b.lines.sort((x, y) => centre(x) - centre(y));
-      touchedBlocks.add(b);
+      if (!moved.length) continue;
+      // 一行一行：同一行来自几块的字并成一行
+      const lab: Ln[] = [];
+      for (const mv of moved) {
+        const same = lab.find((l) => onRow(l, { x0: 0, x1: 0, y0: Math.min(...mv.items.map((it) => it.y0)), y1: Math.max(...mv.items.map((it) => it.y1)) }));
+        const items = [...(same?.items ?? []), ...mv.items].sort((a, c) => a.x0 - c.x0);
+        const line: Ln = { ...mv.from, items, x0: Math.min(...items.map((it) => it.x0)), x1: Math.max(...items.map((it) => it.x1)),
+          y0: Math.min(...items.map((it) => it.y0)), y1: Math.max(...items.map((it) => it.y1)) };
+        if (same) lab.splice(lab.indexOf(same), 1, line); else lab.push(line);
+      }
+      lab.sort((a, c) => centre(a) - centre(c));
+      const label: Bk = { lines: lab, x0, x1, y0: 0, y1: 0 };
+      refit(label);
+      label.x0 = Math.min(label.x0, x0); label.x1 = Math.max(label.x1, x1);
+      for (const l of lab) for (const it of l.items) ownerBk[it.id] = label;
+      after.set(sd.b, [...(after.get(sd.b) ?? []), label]);  // 排在种子块之后；种子块空了也照样占着它的位置
+      place.set(label, place.get(sd.b) ?? { col: sideB(label), band: bandOf(label) });
+      touchedBlocks.add(label); touchedKind.set(label, "label"); labelSeeds.add(label);
     }
+    // 上下紧挨、左右重叠的标签并成一块（"Check if"与"self-employed"）
     for (let again = true; again;) {
       again = false;
-      for (const a of touchedBlocks) for (const c of touchedBlocks) {
-        if (a === c || gone.has(a) || gone.has(c) || c.y0 < a.y0 || !labelSeeds.has(a) || !labelSeeds.has(c)) continue;
+      for (const a of labelSeeds) for (const c of labelSeeds) {
+        if (a === c || gone.has(a) || gone.has(c) || c.y0 < a.y0) continue;
         const lap = Math.min(a.x1, c.x1) - Math.max(a.x0, c.x0);
         if (lap < 0.3 * Math.min(a.x1 - a.x0, c.x1 - c.x0) || c.y0 - a.y1 > 0.6 * hLetter) continue;
         a.lines.push(...c.lines); a.lines.sort((x, y) => centre(x) - centre(y));
         a.x0 = Math.min(a.x0, c.x0); a.x1 = Math.max(a.x1, c.x1); a.y0 = Math.min(a.y0, c.y0); a.y1 = Math.max(a.y1, c.y1);
+        for (const l of c.lines) for (const it of l.items) ownerBk[it.id] = a;
         gone.add(c); again = true;
       }
     }
-    if (gone.size) {
-      const keep = ordered.map((b) => !gone.has(b)), index: number[] = [];
-      let n = 0;
-      for (const [k, b] of ordered.entries()) index[k] = keep[k] ? ++n : 0;
-      for (const [k, b] of ordered.entries()) if (gone.has(b)) {
-        const into = [...touchedBlocks].find((t) => !gone.has(t) && b.lines.every((l) => t.lines.includes(l)));
-        index[k] = into ? index[ordered.indexOf(into)] : 0;
+    // 手写：范围里同一行的手写块整块并进来
+    for (const sd of handSeeds) {
+      const b = sd.b;
+      if (gone.has(b)) continue;
+      for (const o of ordered) {
+        if (o === b || gone.has(o) || plainText(o) || touchedBlocks.has(o)) continue;
+        if (!b.lines.some((l) => o.lines.some((m) => onRow(l, m))) || o.x1 < sd.x0 - 0.5 || o.x0 > sd.x1 + 0.5) continue;
+        b.lines.push(...o.lines); gone.add(o);
+        for (const l of o.lines) for (const it of l.items) ownerBk[it.id] = b;
+        const sib = handSeeds.find((q) => q.b === o);
+        if (sib) { sd.x0 = Math.min(sd.x0, sib.x0); sd.x1 = Math.max(sd.x1, sib.x1); }
+        b.y0 = Math.min(b.y0, o.y0); b.y1 = Math.max(b.y1, o.y1);
       }
-      for (let id = 1; id <= components; id++) if (owner[id]) owner[id] = index[owner[id] - 1];
-      const keptUnder = underlines.filter((_, k) => keep[k]);
-      underlines.length = 0; underlines.push(...keptUnder);
-      for (const b of gone) touchedBlocks.delete(b);
-      ordered.splice(0, ordered.length, ...ordered.filter((b) => !gone.has(b)));
+      b.x0 = Math.min(b.x0, sd.x0); b.x1 = Math.max(b.x1, sd.x1);
+      b.lines.sort((x, y) => centre(x) - centre(y));
+      touchedBlocks.add(b); touchedKind.set(b, "hand");
+    }
+    for (const b of rescuedBks) if (!after.has(b)) gone.add(b);
+    if (gone.size || after.size) {
+      // 新的标签块排在种子块后面；去掉并空了的块；归属、划线换回下标。救出来的种子排在最后，它的标签按阅读顺序插回：
+      // 同一段版面里左栏在右栏前，同一栏里上面的在前，同一行左边的在前
+      const next: Bk[] = [], late: Bk[] = [];
+      for (const b of ordered) {
+        if (!gone.has(b)) next.push(b);
+        for (const l of after.get(b) ?? []) if (!gone.has(l)) (rescuedBks.has(b) ? late : next).push(l);
+      }
+      const rank = (b: Bk) => (place.get(b)!.col === "R" ? 1 : 0);
+      for (const l of late) {
+        const pl = place.get(l)!;
+        const at = next.findIndex((o) => {
+          const po = place.get(o)!;
+          if (po.band !== pl.band) return po.band > pl.band;
+          if (rank(o) !== rank(l)) return rank(o) > rank(l);
+          return o.y0 > l.y0 + 0.5 * hLetter || (Math.abs(o.y0 - l.y0) <= 0.5 * hLetter && o.x0 > l.x0);
+        });
+        next.splice(at < 0 ? next.length : at, 0, l);
+      }
+      const index = new Map(next.map((b, k) => [b, k + 1] as const));
+      for (let id = 1; id <= components; id++) owner[id] = ownerBk[id] && index.has(ownerBk[id]!) ? index.get(ownerBk[id]!)! : 0;
+      underlines.length = 0; underlines.push(...next.map((b) => underOf.get(b)));
+      for (const b of gone) { touchedBlocks.delete(b); touchedKind.delete(b); }
+      ordered.splice(0, ordered.length, ...next);
     }
   }
   // 居中（2026-12-01 复测，股东协议封面“SHAREHOLDERS' AGREEMENT”：译文“股东协议”靠在原标题的左端，偏到页面左边）：
@@ -2261,6 +2426,9 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
   }
   const formSize = formPage ? median(ordered.filter((b) => realLines(b) === 1 && rowText(b) && b.lines.reduce((n, l) => n + l.items.length, 0) >= 5).map(sizeOf)) : 0;
   const stems: number[] = [], glyphCount: number[] = [];
+  // 标签块的框（像素）：手写的块图不带框里的墨迹（见下）
+  const labelRects = ordered.filter((b) => touchedKind.get(b) === "label").map((b) => ({ x0: px(b.x0 - 1), y0: py(b.y0 - 1), x1: px(b.x1 + 1.5), y1: py(b.y1 + 1) }));
+  const inLabel = (x: number, y: number) => labelRects.some((r) => x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1);
   for (const [k, b] of ordered.entries()) {
     const pitch = pitchOf(b);
     const own = sizeOf(b);
@@ -2280,15 +2448,17 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
     const c0 = Math.max(0, Math.floor(((x0 - box.x0) / bw) * w)), c1 = Math.min(w, Math.ceil(((x1 - box.x0) / bw) * w));
     const r0 = Math.max(0, Math.floor(((y0 - box.y0) / bh) * h)), r1 = Math.min(h, Math.ceil(((y1 - box.y0) / bh) * h));
     const pw = Math.max(1, c1 - c0), ph = Math.max(1, r1 - r0), crop = new Uint8Array(pw * ph).fill(255);
-    // 碰着手写的标签、补全了的手写（见上）：块图是框里全部的墨迹；手写的块不带框里印刷字的块的字（那些块换成译文）
-    const touchedHere = touchedBlocks.has(b), handHere = touchedHere && !plainText(b);
+    // 碰着手写的标签、补全了的手写（见上）：块图是框里全部的墨迹；手写的块不带框里印刷字的块的字、标签块框里的墨迹（那些块
+    // 换成译文，标签框里的墨迹由调用方去掉：手写的块图叠在上面，英文又露出来）
+    const touchedHere = touchedBlocks.has(b), handHere = touchedHere && touchedKind.get(b) === "hand";
     for (let y = 0; y < ph; y++) {
       const row = (r0 + y) * w, gr = Math.floor((r0 + y) / f) * gw;
       for (let x = 0; x < pw; x++) {
         const i = row + c0 + x;
         if (data[i] < 128) {
           const o = owner[label[gr + (((c0 + x) / f) | 0)]];
-          if (o === k + 1 || letterOf[i] === k + 1 || (touchedHere && !(handHere && o > 0 && plainText(ordered[o - 1])))) crop[y * pw + x] = data[i];
+          if (o === k + 1 || letterOf[i] === k + 1 ||
+            (touchedHere && !(handHere && ((o > 0 && plainText(ordered[o - 1])) || inLabel(c0 + x, r0 + y))))) crop[y * pw + x] = data[i];
         }
       }
     }
@@ -2318,7 +2488,7 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
     out.push({ x0, y0, x1, y1, lines: realLines(b), pitch: pitch > 0 ? pitch : 1.2 * size, size, align, col, band,
       ...(frame && (frame.x0 < x0 - 0.5 || frame.x1 > x1 + 0.5) ? { frame } : {}),
       ...(underlines[k] ? { underline: underlines[k] } : {}),
-      ...(furnitureBands.has(band) ? { furniture: true } : {}), ...(touchedHere ? { touched: true } : {}), png: encodePngBits(pw, ph, crop, true), pxW: pw, pxH: ph });
+      ...(furnitureBands.has(band) ? { furniture: true } : {}), ...(touchedHere ? { touched: touchedKind.get(b) } : {}), png: encodePngBits(pw, ph, crop, true), pxW: pw, pxH: ph });
   }
   // 粗体（2026-12-01 复测，股东协议封面的标题和各方名称、“4. BOARD OF DIRECTORS”：译文都成了常规体）：竖笔比本页正文粗出
   // 两成五以上——按字号折算的粗细与绝对粗细都要粗：只看折算的，全是 x 高度字母的“among”字号量小了、折算后显粗；只看绝对的，

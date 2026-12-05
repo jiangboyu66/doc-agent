@@ -3742,7 +3742,7 @@ await test("扫描表单的第 34 行、签名栏（scan-line-form-2.pdf，2026-
   assert(n > 20, `碰着竖线的手写笔画留在底图上：${n} 个像素`);
 });
 
-await test("扫描表单的格号、签名栏的标签（scan-line-form-3.pdf，2026-12-05 会话 ca0c2a1f 1988 年 1040 表第 2 页）：坐在行线上的\"9\"进了格号\"49\"的块图；\"Date\"不与上面手写的日期并块，手写的日期补全成一块；手写的一笔碰着\"P\"的标签整行一块、记 touched；后面紧贴手写邮编的\"ZIP code\"不记", async () => {
+await test("扫描表单的格号、签名栏的标签（scan-line-form-3.pdf，2026-12-05 会话 ca0c2a1f 1988 年 1040 表第 2 页）：坐在行线上的\"9\"进了格号\"49\"的块图；\"Date\"不与上面手写的日期并块，手写的日期补全成一块；手写的一笔碰着\"P\"的标签整行一块、记 touched \"label\"（1.4.14 起分 label、hand）；后面紧贴手写邮编的\"ZIP code\"不记", async () => {
   const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
   const pages = await extractPdf(await fixture("scan-line-form-3.pdf"), { scanBlocks: true });
   const t = pages[0].scan?.textBlocks;
@@ -3762,13 +3762,20 @@ await test("扫描表单的格号、签名栏的标签（scan-line-form-3.pdf，
   assert(date.length === 1, `"Date"自成一块：${show(blocks.filter((b) => b.y0 > 290 && b.y1 < 325))}`);
   // 手写的"Jan. 1,"（320 起，到 376）原来分成"Jan."与"1,"两块：顺着行补全成一块，记 touched（块图是框里全部的墨迹）
   const hand = blocks.filter((b) => b.y0 < 300 && b.y1 > 310 && b.x1 > 318 && b.x0 < 376);
-  assert(hand.length === 1 && hand[0].touched && hand[0].x0 < 317 && hand[0].x1 > 374, `手写的日期一块、记 touched：${show(hand)}`);
+  assert(hand.length === 1 && hand[0].touched === "hand" && hand[0].x0 < 317 && hand[0].x1 > 374, `手写的日期一块、记 touched "hand"：${show(hand)}`);
   // "Preparer's social security no."（460 起，基线 352）：手写的一笔与"P"连成一团，标签整行一块，记 touched
   const label = blocks.filter((b) => b.y0 < 349 && b.y1 > 349 && b.x1 > 540);
-  assert(label.length === 1 && label[0].touched && label[0].x0 < 461, `标签整行一块、记 touched：${show(label)}`);
+  assert(label.length === 1 && label[0].touched === "label" && label[0].x0 < 461, `标签整行一块、记 touched "label"：${show(label)}`);
+  // 1.4.14：标签块只是标签那一行（调用方去掉框里的墨迹、写上译文）；上面手写的那一笔连着"P"的一团另是手写的块，块图不带标签框里的墨迹
+  assert(label[0].y0 > 340 && label[0].y1 < 354, `标签块只占标签那一行：${show(label)}`);
   // "ZIP code"（410 起，基线 376）：后面紧贴着手写的"5"，标签本身完整，照常换成译文
   const zip = blocks.filter((b) => b.x0 > 405 && b.x0 < 412 && b.y0 < 373 && b.y1 > 373);
   assert(zip.length === 1 && !zip[0].touched && zip[0].x1 < 442, `"ZIP code"一块、不记 touched：${show(zip)}`);
+  // 写进 Word 的 descr 照样分 label、hand（1.4.13 只写 true，调用方分不出哪块能写回译文）
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const { data } = await pdfToDocx(await fixture("scan-line-form-3.pdf"), { mode: "flow", scanBlocks: true });
+  const kinds = [...docXml(data).matchAll(/&quot;touched&quot;:(true|&quot;(\w+)&quot;)/g)].map((m) => m[2] ?? m[1]);
+  assert(kinds.includes("label") && kinds.includes("hand") && !kinds.includes("true"), `descr 的 touched：${kinds.join(",")}`);
 });
 
 const failed = results.filter((r) => !r.ok);
