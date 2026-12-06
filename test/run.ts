@@ -3778,6 +3778,58 @@ await test("扫描表单的格号、签名栏的标签（scan-line-form-3.pdf，
   assert(kinds.includes("label") && kinds.includes("hand") && !kinds.includes("true"), `descr 的 touched：${kinds.join(",")}`);
 });
 
+await test("扫描表单首页的版式（scan-line-form-4.pdf，2026-12-06 会话 1fd6a0a8 1988 年 1040 表第 1 页）：竖线一段段的也认作表单；表头大字与旁边两行小字分开；隔着勾选框的行号；上下两行粘连的粗体小字归回各行；碰着表格框线的字拆下来；局部的栏间空白拆开同一行；贴着竖线的词、填写线上的手写、粘连的大号标题；降部落在横线与竖线交点旁的字", async () => {
+  const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
+  const pages = await extractPdf(await fixture("scan-line-form-4.pdf"), { scanBlocks: true });
+  const t = pages[0].scan?.textBlocks;
+  assert(t, "表单页拆块");
+  const blocks = t!.blocks;
+  const show = (bs: typeof blocks) => JSON.stringify(bs.map((b) => [b.x0, b.y0, b.x1, b.y1, b.lines, b.size].map((v) => Math.round(v * 10) / 10).concat(b.touched ? [b.touched] as any : [])));
+  const within = (x0: number, y0: number, x1: number, y1: number) => blocks.filter((b) => b.x0 < x1 && b.x1 > x0 && b.y0 < y1 && b.y1 > y0);
+  // 表头：特大的"9000"（30–113 pt）一块，右边两行小字（121 起）另成块，不在"9000"的块里
+  const big = within(30, 25, 115, 47).filter((b) => b.x0 < 35);
+  assert(big.length === 1 && big[0].x1 < 118, `"9000"一块、不带右边的小字：${show(within(25, 20, 260, 50))}`);
+  assert(within(121, 26, 250, 44).filter((b) => b.x0 >= 118).length >= 1, `小字另成块：${show(within(25, 20, 260, 50))}`);
+  // 报税身份：行号"1"…"5"（60 pt）各自一块（行号与说明之间隔着勾选框，近七个字高），说明从 110 起
+  const numbers = blocks.filter((b) => b.x0 > 57 && b.x1 < 69 && b.y0 > 60 && b.y1 < 140);
+  assert(numbers.length === 5, `五个行号各自一块：${show(within(55, 60, 360, 140))}`);
+  // 第 5 行的说明（基线 136，下面的横线连着页边的竖线，"g""y""("碰着它）整行一块，不并进第 4 行的两行说明
+  const row5 = within(105, 128, 360, 139).filter((b) => b.x0 > 100);
+  assert(row5.length === 1 && row5[0].y0 > 126 && row5[0].x1 > 350, `第 5 行的说明一块：${show(within(105, 100, 360, 140))}`);
+  // 右栏"No. of boxes / checked on 6a / and 6b"：一块，不按手写算
+  const right = within(468, 236, 530, 262);
+  assert(right.length === 1 && !right[0].touched, `右栏的说明一块：${show(right)}`);
+  // 行数按三行算：粘连的字形（No. 的 N 连着下一行的 ch）够到下一行，行框不按它量，否则相邻两行重叠、算成一行；
+  // 块的行数是全页判断粗体的基准（两行以上的块），1040 第 2 页就因少算一行，行号 41、47、57、58 不再标粗体
+  eq(right[0].lines, 3, `右栏的说明三行：${show(right)}`);
+  // 受抚养人表的最后一栏（400–438 pt）与右栏（446 起）：没有一块跨过两者之间的空白
+  const across = within(390, 270, 520, 325).filter((b) => b.x0 < 438 && b.x1 > 446);
+  assert(across.length === 0, `表的最后一栏与右栏不并块：${show(within(390, 270, 520, 325))}`);
+  // 表格框里的第 23 行（基线 592，"right""through"的"g"碰着下面的横线）：整行一块，从 110 到 488
+  const row23 = within(105, 584, 495, 595);
+  assert(row23.length === 1 && row23[0].x0 < 111 && row23[0].x1 > 486 && row23[0].y0 > 582, `第 23 行一块：${show(within(100, 560, 500, 620))}`);
+  // "lived here"（400 起，"l"贴着 399.25–400.25 的竖线，竖线连着各行横线和页边，是整页的框）在表头的块里
+  const lived = within(398, 283, 438, 289).filter((b) => b.x0 < 438);
+  assert(lived.length === 1 && lived[0].x0 < 401 && !lived[0].touched, `"lived here"一块、从竖线边起：${show(within(390, 270, 440, 292))}`);
+  // "● lived with you"（基线约 307.5，446 起）后面的填写线（520–548）和线上手写的"2"不在它的块里
+  const live = within(446, 303, 500, 307).filter((b) => b.x0 > 440 && b.x0 < 450);
+  assert(live.length === 1 && live[0].x1 < 519, `"● lived with you"的块不带手写的"2"：${show(within(440, 296, 560, 312))}`);
+  // 左栏大号粗体的分节标题"Adjustments / to Income"（40 起，"j"连着下一行的"I"）：一块，不当手写
+  const head = within(38, 365, 125, 390).filter((b) => b.x0 < 45);
+  assert(head.length === 1 && !head[0].touched && head[0].x1 > 110 && head[0].y1 > 386 && head[0].y0 < 368, `标题一块：${show(within(30, 355, 130, 395))}`);
+  // 第 23 行的"your"（"y"的降部落在横线上、旁边就是下面格子"24"的右边线和横线的交点，交点右边横线断开一小道）：进块，底图上横线以上不留墨迹
+  const g = decodeGrayPng(Buffer.from(t!.background));
+  const sx = g.w / pages[0].width, sy = g.h / pages[0].height;
+  const ink = (x0: number, y0: number, x1: number, y1: number) => {
+    let n = 0;
+    for (let y = Math.round(y0 * sy); y < Math.round(y1 * sy); y++) for (let x = Math.round(x0 * sx); x < Math.round(x1 * sx); x++) if (g.data[y * g.w + x] < 128) n++;
+    return n;
+  };
+  const yr = row23[0];
+  eq(ink(yr.x0, 585, yr.x1, 592.6), 0, `第 23 行的字（含"your"）都进了块：${show(row23)}`);
+  assert(ink(100, 593.3, 560, 594.3) > 0.9 * 460 * sx, "第 23 行下面的横线留在底图上");
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);
 if (failed.length) {
