@@ -3858,6 +3858,28 @@ await test("歪了的黑白扫描表单（scan-line-form-5.pdf，2026-12-07 会�
   assert(/name="pdf2word-scan 1" descr="\{&quot;figures&quot;:\[\],&quot;form&quot;:true\}"/.test(docXml(data)), "底图的 descr 记下附图与表单");
 });
 
+await test("手写碰着印刷标签、压着格线（scan-line-form-6.pdf，2026-12-07 会话 0fa90e58 1988 年 Form 4562）：格顶标签下面顶着它的手写姓名、与标签的字连成一团，标签单独一块一行，手写（连同词与词之间隔开的部分）不进块；表格最下一道横线上的手写连着框、中间一个字母断开，也不进块", async () => {
+  const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
+  const pages = await extractPdf(await fixture("scan-line-form-6.pdf"), { scanBlocks: true });
+  const t = pages[0].scan?.textBlocks;
+  assert(t && t.form === true, "表单页拆块、认作表单");
+  const blocks = t!.blocks;
+  const show = (bs: typeof blocks) => JSON.stringify(bs.map((b) => [b.x0, b.y0, b.x1, b.y1, b.lines].map(Math.round)));
+  // 13 行说明照旧各是一块
+  for (const base of [60, 74, 88, 102, 116, 130, 144, 170, 184, 198, 220, 234, 248]) {
+    const own = blocks.filter((b) => Math.abs(b.x0 - 110) <= 3 && b.y0 < base - 3 && b.y1 > base - 3);
+    eq(own.length, 1, `基线 ${base} 的说明是一块：${show(blocks.filter((b) => b.y0 < base && b.y1 > base - 8))}`);
+  }
+  // 标签（基线 698）一块一行，不带下面的手写（基线 710.5，右到 283）
+  const near = blocks.filter((b) => b.y1 > 688 && b.y0 < 716);
+  const label = near.filter((b) => b.y0 < 696);
+  assert(label.length === 1 && label[0].lines === 1 && label[0].y1 < 702 && label[0].x1 < 215, `标签单独一块：${show(near)}`);
+  assert(!near.some((b) => b.y1 > 703), `手写姓名不进块：${show(near)}`);
+  // 横线上的手写（基线 770.6，断开的 e 抬高到 768.2）
+  const low = blocks.filter((b) => b.y1 > 755 && b.y0 < 775);
+  eq(low.length, 0, `格线上的手写不进块：${show(low)}`);
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);
 if (failed.length) {
