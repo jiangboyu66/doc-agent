@@ -304,6 +304,24 @@ function joinSplitLabel(l: Line): void {
     return;
   }
 }
+/**
+ * 编号被字体拆成两个文字片段：粗体的"3"、常规体的"."（2026-12-07 会话 4e39afc1，ON Semiconductor 保密协议第 3 条）。
+ * 各自都不像编号，这一行不算以编号起头：编号后的制表间距被当成两端对齐拉开的词距，写成一个空格，第 3 条的编号与
+ * 标题挤在一起，别的条都隔着制表符。两段紧挨着（相隔不过一成字号）、合起来是编号、后一段只是标点的，并成一段，
+ * 用前一段的字体
+ */
+function joinStyledLabel(l: Line): void {
+  if (l.spans.length < 3) return;
+  const [a, b] = l.spans;
+  if (a.img || b.img || a.fill || b.fill) return;
+  const ta = a.text.trim(), tb = b.text.trim();
+  if (!ta || !tb || tb.length > 2 || /\p{L}|\d/u.test(tb) || BULLET.test(ta) || CLAUSE_LABEL.test(ta)) return;
+  if (Math.abs(b.x0 - a.x1) > 0.1 * a.size || Math.abs(b.baseline - a.baseline) > 0.1 * a.size) return;
+  const label = ta + tb;
+  if (!BULLET.test(label) && !CLAUSE_LABEL.test(label)) return;
+  const sum = (f: (x: Span) => number | undefined) => (f(a) !== undefined && f(b) !== undefined ? f(a)! + f(b)! : undefined);
+  l.spans.splice(0, 2, { ...a, text: label, x1: b.x1, natural: sum((x) => x.natural), wordW: sum((x) => x.wordW) });
+}
 const BULLET = /^(\[ ?\d(?: ?\d){0,3} ?\]|\[ ?(?:請 ?求 ?項|図) ?\d(?: ?\d){0,2} ?\]|[•·▪■□◆◇○●◦‣⁃∙➢➤►▸☐☑☒\-–—*]|\(?\d{1,3}[.)、]|\(?[a-zA-Z][.)]|\([ivxIVX]+\)|[ivxIVX]+[.)]|[一二三四五六七八九十]+[、.．])$/;
 const CJK = /[⺀-鿿豈-﫿＀-￯　-〿]/;
 
@@ -1481,6 +1499,7 @@ function groupParagraphs(lines: Line[], r: Region, ctx?: Ctx): Array<{ lines: Li
   // （权利要求的各要素，比正文缩进一两个字）不算，否则它后面的折行回到正文左边界时对不上
   const contLeft: Array<number | null> = [];
   if (ocrLayer) for (const l of lines) joinSplitLabel(l);
+  if (ctx?.mode === "flow") for (const l of lines) joinStyledLabel(l);
   const edges = localEdges(lines, r);
   markProseLines(lines, r, edges, ctx);
   const wraps = wrapEdges(lines, r, edges);
@@ -1520,7 +1539,10 @@ function groupParagraphs(lines: Line[], r: Region, ctx?: Ctx): Array<{ lines: Li
       const ta = lineString(a), tl = lineString(l);
       const nearEdge = ocrLayer && a.x1 >= edge - 1.5 * lineEm(a);
       const ocrWrap = nearEdge && !/[。．.！!？?：:]$/.test(ta);
-      const wrapped = a.x1 + firstWordWidth(l) + 0.25 * a.size > edge - 0.5 || ocrWrap;
+      // 行尾是画出来的填写线、一直画到右边的（"Name: ______"）：是一栏，不是折行，下一栏另起一段（填写线原来是段落边框，
+      // 这样的几行本来就各是一段）
+      const endsFill = !!a.spans[a.spans.length - 1].fill && a.x1 >= edge - lineEm(a);
+      const wrapped = (a.x1 + firstWordWidth(l) + 0.25 * a.size > edge - 0.5 || ocrWrap) && !endsFill;
       // 左边界的容差：识别框的左端也参差（续行从 113.8–117.6 起排，"N-D Image" 从 120 起排），以左括号开头的行，括号的
       // 笔画落在字框右半边，识别框还要再靠右半个字宽；上一行排到右界、句子没写完时，下一行只可能是续行，
       // 再放宽到 1.5 个字宽（符号说明的续行从 114–130 起排）。按 3pt 判断，续行被当成另一段的开头
@@ -1580,6 +1602,21 @@ function groupParagraphs(lines: Line[], r: Region, ctx?: Ctx): Array<{ lines: Li
       // （"…順次取得される。" / "他のカメラ装置20についても同様"）
       const sentenceWrap = nearEdge && /[。．]$/.test(ta) && /[\u3041-\u30ff]/.test(ta) && !startsBullet && bodyLeft !== null &&
         Math.abs(l.x0 - bodyLeft) <= Math.max(3, 0.7 * lineEm(l));
+      // 加大行距的一段（流式模式）：协议开头带填写线的一段按两倍行距排（基线相距 27.5 pt，字号 10.5），每一行都超过行距上限，
+      // 一句话断成五段，各自翻译（"本协议（"本协议"）于" / "____日，____，____（"生效日期"）由" / …，2026-12-07 保密协议）。
+      // 行距不过三个字号、与本段已有的行距相同，上一行排满了没写完一句话、下一行接着写（也可以以填写线起头），是同一段
+      // 本段只有一行时，它比下一行靠右的只能是首行缩进（不过栏宽的 15%）：缩进一栏里释义的末行（"…; and any entity"）下面
+      // 空一行接着的正文不是它的续行
+      const spaced = ctx?.mode === "flow" && !gapOk && sizeOk && wrapped && leftOk && !startsBullet && !hasBigGap(a, true) && !hasBigGap(l) &&
+        gap > 0.5 * a.size && gap <= 3 * Math.max(a.size, l.size) && (!pitch || Math.abs(gap - pitch) <= 0.2 * pitch + 0.6) &&
+        (P.length >= 2 || a.x0 - l.x0 <= 0.15 * (r.x1 - r.x0)) &&
+        (continuesSentence(a, l, edge) || (/^_/.test(tl) && openEnded(a, edge) && a.spans[a.spans.length - 1].bold === l.spans[0].bold));
+      if (spaced) {
+        if (contLeft[paras.length - 1] === null) contLeft[paras.length - 1] = l.x0;
+        P.push(l);
+        paraEdge[paraEdge.length - 1] = Math.max(paraEdge[paraEdge.length - 1], edges[idx]);
+        return;
+      }
       if (sizeOk && gapOk && (!startsBullet || inlineToken || element) && !hasBigGap(l) &&
         (((wrapped || runOn || quoteOpen || sentenceWrap) && leftOk && !hasBigGap(a, true)) || centered || element)) {
         if (contLeft[paras.length - 1] === null && !(element && !((wrapped || runOn || quoteOpen) && leftOk) && !centered)) contLeft[paras.length - 1] = l.x0;
@@ -1916,8 +1953,12 @@ function buildPara(lines: Line[], r: Region, blockEdge: number, ctx: Ctx): Para 
           // 大间距 → 制表符，制表位就是原文字的横坐标；
           // 最后一段顶到右边界（公式编号"(1)"、页码等）→ 右对齐制表位，放在段尾的位置，
           // 不受字宽差异影响，永远不会被挤到下一行
+          // 多行段落首行的末一段是正文的开头，两端对齐把它撑到了右边界，不是顶到右边的编号：条款编号后的正文（"1.⇥The Parties
+          // shall …"）设成右对齐制表位，Word 把制表符一直推到行尾，编号与正文之间时而一大截、时而没有（2026-12-07 保密协议）
           const isLastSeg = !l.spans.slice(si + 1).some((o, k) => o.x0 - l.spans[si + k].x1 > Math.max(1.2 * l.size, 12));
-          const tab: TabStop = isLastSeg && r.x1 - l.x1 <= 3 && !r.cell
+          const bodyStart = lines.length > 1 && li === 0;
+          // 画到右边的填写线（"Title:⇥______"）照样从线的起点排，与上一行"Name: ______"的线一样
+          const tab: TabStop = isLastSeg && !bodyStart && !s.fill && r.x1 - l.x1 <= 3 && !r.cell
             ? { pos: Math.round((Math.min(l.x1, r.x1) - r.x0) * 20) / 20, align: "right" }
             : { pos: Math.round((s.x0 - r.x0) * 20) / 20, align: "left" };
           if (!tabs.some((t) => Math.abs(t.pos - tab.pos) < 1)) tabs.push(tab);
@@ -2649,6 +2690,36 @@ function applyTextDecorations(spans: Span[], segs: Seg[], used: Set<Seg>): HSeg[
   return rules;
 }
 
+/**
+ * 正文行里的填写线（流式模式）：画在一行文字的下划线高度上、上面没有文字、左右紧挨着这一行的字（"______day of ________,
+ * ______ (the "Effective Date")"、"the laws of the state of ________. Neither Party"）。原来写成一个带下边框的空段落，按原文的
+ * 横坐标缩进放在这一行下面，前后的字用制表位排在原来的位置：线与字各排各的，字的宽度一变（翻译、换字体），字压到线上、
+ * 线与字之间空出一大截；一句话中间有填写线的，在线那里断成三段，各自翻译（2026-12-07 会话 3cc8c97e，保密协议首页、第 8 条）。
+ * 改成同样长度的一串下划线字符，作为这一行的文字随文字排：段落照常成段，线跟着前后的字走，翻译时整句连同空位一起译。
+ * 文字压在线上的（填了字的格、比文字长的下划线）、不挨着同一行文字的（签名线、分隔线）照旧
+ */
+function inlineFillLines(rules: HSeg[], free: Span[]): Span[] {
+  const made: Span[] = [];
+  for (let k = rules.length - 1; k >= 0; k--) {
+    const h = rules[k];
+    const row = free.filter((s) => !s.img && s.text.trim() && h.y >= s.baseline - 0.5 && h.y <= s.baseline + 0.35 * s.size);
+    if (!row.length || row.some((s) => Math.min(h.x1, s.x1) - Math.max(h.x0, s.x0) > 1)) continue;
+    const gapTo = (s: Span) => Math.max(h.x0 - s.x1, s.x0 - h.x1);
+    const ref = row.reduce((a, b) => (gapTo(b) < gapTo(a) ? b : a));
+    // 标签与线之间可以空一截（"Title:" 后的线与上一行 "Name:" 后的线从同一处起画）
+    if (gapTo(ref) > 3 * ref.size || h.x1 - h.x0 < 1.5 * ref.size) continue;
+    const uw = measureWord("_", ref.font, ref.bold, ref.italic, ref.size) ?? 0.5 * ref.size;
+    const n = Math.max(3, Math.round((h.x1 - h.x0) / uw));
+    made.push({
+      text: "_".repeat(n), x0: h.x0, x1: h.x1, top: ref.top, bottom: ref.bottom, baseline: ref.baseline, size: ref.size, font: ref.font,
+      bold: ref.bold, italic: ref.italic, color: ref.color, natural: n * uw, wordW: n * uw, spaceW: ref.spaceW, wordSpaceW: ref.wordSpaceW, rawFont: ref.rawFont,
+      fill: true,
+    });
+    rules.splice(k, 1);
+  }
+  return made;
+}
+
 // ---------------------------------------------------------------------------
 // 分栏检测
 // ---------------------------------------------------------------------------
@@ -3121,6 +3192,11 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
     // 删除线 / 下划线也标在表格单元格里的文字上（2026-11-26 LTB-03 附件一：表内整行删除线丢失，原来只看表格外的文字）；
     // 没对上任何文字的线照旧
     const rules = applyTextDecorations(pg.spans, pg.segs, used);
+    if (flow) {
+      const fills = inlineFillLines(rules, free);
+      pg.spans.push(...fills);
+      free.push(...fills);
+    }
     return { pg, tables, free, rules, figures, frames, bgs, formLines: undefined as Line[] | undefined, scanBlocks: undefined as NonNullable<Para["textBoxes"]> | undefined, diagram: undefined as DiagramPlan | undefined };
   });
 

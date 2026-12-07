@@ -3880,6 +3880,29 @@ await test("手写碰着印刷标签、压着格线（scan-line-form-6.pdf，202
   eq(low.length, 0, `格线上的手写不进块：${show(low)}`);
 });
 
+await test("正文里画出来的填写线（fill-lines-text.pdf，2026-12-07 会话 3cc8c97e 保密协议）：开头两倍行距、带填写线的一句是一整段，空位是随文字排的一串下划线；条款编号后是左对齐制表位，首行两端对齐不改成右对齐制表位；第 2 条句中的填写线不把条款断开；编号被字体拆成两段的第 3 条（会话 4e39afc1）也是编号、制表符、正文；\"Name:\"\"Title:\"各是一段", async () => {
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const { data } = await pdfToDocx(await fixture("fill-lines-text.pdf"), { mode: "flow" });
+  const xml = docXml(data);
+  const paras = [...xml.matchAll(/<w:p[ >][\s\S]*?<\/w:p>/g)].map((m) => m[0]);
+  const text = (p: string) => [...p.matchAll(/<w:t[^>]*>([^<]*)<\/w:t>|<w:tab\/>/g)].map((m) => (m[1] === undefined ? "\t" : m[1])).join("");
+  const texts = paras.map(text).filter((t) => t.trim());
+  const show = JSON.stringify(texts.map((t) => t.slice(0, 60)));
+  // 没有带下边框的空段落（填写线都进了文字）
+  assert(!paras.some((p) => /<w:pBdr>/.test(p) && !text(p).trim()), `没有画填写线的空段落：${show}`);
+  const opening = texts.filter((t) => /made and entered into this/.test(t));
+  eq(opening.length, 1, `开头一段：${show}`);
+  assert(/this _{5,} ?day of _{5,}, _{5,} \(the “Effective Date”\) by and between _{5,} ?a _{5,} ?corporation, and _{5,} ?a _{5,} ?corporation, \(collectively/.test(opening[0]), `开头一整句连同空位：${opening[0]}`);
+  // 第 3 条的编号是粗体的"3"加常规体的"."（两个文字片段），同样是编号、制表符、正文
+  for (const n of ["1.", "2.", "3."]) {
+    const p = paras.find((x) => text(x).startsWith(n + "\t"));
+    assert(p, `${n} 编号后是制表符：${show}`);
+    assert(/<w:tab w:val="left" w:pos="1440"\/>/.test(p!) && !/<w:tab w:val="right"/.test(p!), `${n} 制表位在 1 英寸、左对齐：${p!.slice(0, 600)}`);
+  }
+  assert(texts.some((t) => /^2\.\tThis Agreement is to be governed .* laws of the state of _{5,} ?\. Neither Party .* signed by said Party\.$/.test(t)), `第 2 条一整段：${show}`);
+  assert(texts.some((t) => /^Name:\s*_{20,}$/.test(t)) && texts.some((t) => /^Title:\s*_{20,}$/.test(t)), `Name、Title 各一段：${show}`);
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);
 if (failed.length) {

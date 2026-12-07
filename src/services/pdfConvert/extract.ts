@@ -49,6 +49,8 @@ export interface Span {
   tracking?: number;
   /** 文字底色（Word 的突出显示 / 字符底纹，PDF 里是紧贴文字的填充矩形），RRGGBB */
   bg?: string;
+  /** 画出来的填写线改写成的一串下划线（layout.ts inlineFillLines，流式模式） */
+  fill?: boolean;
 }
 
 /**
