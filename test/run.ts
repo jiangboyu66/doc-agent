@@ -3830,6 +3830,34 @@ await test("扫描表单首页的版式（scan-line-form-4.pdf，2026-12-06 会�
   assert(ink(100, 593.3, 560, 594.3) > 0.9 * 460 * sx, "第 23 行下面的横线留在底图上");
 });
 
+await test("歪了的黑白扫描表单（scan-line-form-5.pdf，2026-12-07 会话 0fa90e58 1988 年 Form 4562）：整页歪 1.4° 的黑白扫描先转正、认作表单，每一行说明各是一块、单行；降部压着表格上边线的分节标题自成一块，不与线下(c)栏两行表头并；底图的 descr 记下附图（没有）与表单", async () => {
+  const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
+  const pages = await extractPdf(await fixture("scan-line-form-5.pdf"), { scanBlocks: true });
+  assert(Math.abs(Math.abs(pages[0].deskewed ?? 0) - 1.4) <= 0.3, `转正约 1.4°：${pages[0].deskewed}`);
+  const t = pages[0].scan?.textBlocks;
+  assert(t, "表单页拆块");
+  assert(t!.form === true, "认作表单");
+  eq(JSON.stringify(t!.figures), "[]", "没有附图");
+  const blocks = t!.blocks;
+  const show = (bs: typeof blocks) => JSON.stringify(bs.map((b) => [b.x0, b.y0, b.x1, b.y1, b.lines].map(Math.round)));
+  // 13 行说明（与 scan-line-form.pdf 同一页）：转正后各是一块、单行，起点在说明一栏
+  const bases = [60, 74, 88, 102, 116, 130, 144, 170, 184, 198, 220, 234, 248];
+  for (const base of bases) {
+    const own = blocks.filter((b) => Math.abs(b.x0 - 110) <= 3 && b.y0 < base - 3 && b.y1 > base - 3);
+    eq(own.length, 1, `基线 ${base} 的说明是一块：${show(blocks.filter((b) => b.y0 < base && b.y1 > base - 8))}`);
+    eq(own[0].lines, 1, `基线 ${base} 的说明只有一行：${show(own)}`);
+  }
+  // 分节标题（基线 699.4，降部压着 700 的上边线）一块一行；(c)栏两行表头（基线 711、720）另一块
+  const near = blocks.filter((b) => b.y1 > 688 && b.y0 < 725);
+  const head = near.filter((b) => b.y0 < 699);
+  assert(head.length === 1 && head[0].lines === 1 && head[0].y1 < 704, `分节标题自成一块：${show(near)}`);
+  const cols = near.filter((b) => b.y0 > 701);
+  assert(cols.length === 1 && cols[0].lines === 2, `(c)栏两行表头一块：${show(near)}`);
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const { data } = await pdfToDocx(await fixture("scan-line-form-5.pdf"), { mode: "flow", scanBlocks: true });
+  assert(/name="pdf2word-scan 1" descr="\{&quot;figures&quot;:\[\],&quot;form&quot;:true\}"/.test(docXml(data)), "底图的 descr 记下附图与表单");
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);
 if (failed.length) {

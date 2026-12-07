@@ -2954,7 +2954,12 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
     const blocks = flow && opts.scanBlocks && opts.unread?.has(pg.index) && pg.scan?.textBlocks?.blocks.length ? pg.scan.textBlocks : undefined;
     if (blocks && bgs.includes(pg.scan!.image)) {
       const whole = pg.scan!.image;
-      const bg: ImageBox = { ...whole, png: blocks.background, role: "scan", pageNo: pg.index + 1 };
+      // 底图上附图的范围（占整张图的比例）和是不是表单页，写进图的说明（descr）：调用方只翻译附图范围里留在底图上的字（1.4.16）。
+      // 1988 年 Form 4562（2026-12-07 会话 0fa90e58）：表单底图上没拆下来的"Business or activity…"、手写的"Helicopter"、
+      // 反白的"Part I"被当成图里的字，译文"营业活动 直升机""第一部分"按大字重画，伸出表格左边线、压在第一部分的标题上
+      const gw = whole.x1 - whole.x0 || 1, gh = whole.y1 - whole.y0 || 1, r4 = (v: number) => Math.round(Math.min(1, Math.max(0, v)) * 10000) / 10000;
+      const figs = (blocks.figures ?? []).map((g) => [r4((g.x0 - whole.x0) / gw), r4((g.y0 - whole.y0) / gh), r4((g.x1 - whole.x0) / gw), r4((g.y1 - whole.y0) / gh)]);
+      const bg: ImageBox = { ...whole, png: blocks.background, role: "scan", pageNo: pg.index + 1, alt: JSON.stringify({ figures: figs, form: !!blocks.form }) };
       scanStats.blockPages.push(pg.index + 1);
       scanStats.textBlocks += blocks.blocks.length;
       // 文字层里另外加的字（页码、页眉）：不在扫描图里，各按原位置放进自己的文本框，照原样保留（见 nativeTextBoxes）

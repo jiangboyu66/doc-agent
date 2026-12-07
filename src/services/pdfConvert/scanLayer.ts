@@ -92,7 +92,14 @@ export interface ScanSplit {
    * background 是抹掉这些字之后的整页位图（PNG，与原图同样大小）：附图、条码、表格线和附图框里的标注留着。
    * 块放进原位置的文本框，识别、翻译后文字落回原来的地方，图留在底图上（US20040163766A1，2026-11-27）
    */
-  textBlocks?: { blocks: ScanTextBlock[]; background: Buffer };
+  textBlocks?: {
+    blocks: ScanTextBlock[]; background: Buffer;
+    /**
+     * 1.4.16：附图的范围（页面坐标，pt）：框里的字是附图的标注，留在底图上；form：这页按表单分块。调用方只在附图范围里翻译底图上的字：
+     * 附图以外留在底图上的字（白底黑框里的反白字、碰着框线没拆下来的字母、手写）不是标注，不能当图里的字重画
+     */
+    figures?: Box[]; form?: boolean;
+  };
   /**
    * 页上有文字层，但它不是图里那些字的识别层：文字层的字下面没有墨迹（页码、页眉、批注是另外加的），图里却还有成行的字。
    * 这样的页按没有文字层的扫描页拆块（textBlocks），文字层的字另外照原样保留（研发测试包 10 号同类：只有页码可以选中、
@@ -1427,16 +1434,41 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
     }
     return false;
   };
+  // 1.4.16：横线正贴着上一行的下沿、或碰着下一行的字时，行框里靠边的几行像素也看（上一行下沿往上、下一行上沿往下三成字高）：
+  // 那一行像素是一道干净的横线（见 wide）、又是细细一道（上下隔着四分之一个字高就不黑了），是横线。1988 年 Form 4562：
+  // "Section B.—Depreciation"的下沿就压在表格的上边线上，标题与下面(c)栏的表头并成一块，译文压着线。
+  // 只看两行之间的空白看不到这道线。转正后的扫描图上细线落在两行像素之间，每行只黑一半，又略有起伏：相邻三行像素有一行黑就算
+  // （2026-12-07 会话 0fa90e58）。实心的字块（scan-letter 用深色短块当字）整行都黑，不是细细一道，也隔着字距断开，不算
   const floorBetween = (a: Box, b: Box) => {
     const [u, d] = a.y1 <= b.y0 ? [a, b] : [b, a];
     const r0 = py(u.y1) + 1, r1 = py(d.y0) - 1;
     let c0 = px(Math.max(a.x0, b.x0)), c1 = px(Math.min(a.x1, b.x1));
-    if (r1 < r0 || c1 - c0 < 3) return false;
+    if (c1 - c0 < 3) return false;
     if (c1 - c0 + 1 < wPx) { c0 = Math.round((c0 + c1 - wPx) / 2); c1 = c0 + wPx - 1; }
     for (let rr = r0; rr <= r1; rr++) {
       let n = 0;
       for (let c = c0; c <= c1; c++) if (dark(c, rr)) n++;
       if (n >= 0.8 * (c1 - c0 + 1)) return true;
+    }
+    const lo = px(Math.min(a.x0, b.x0)), hi = px(Math.max(a.x1, b.x1));
+    // 一道干净的横线：上下相邻三行像素里有一行黑就算这一列黑，黑过两行合起来的宽度的九成五，中间断开的地方不过 0.15 个字高。
+    // 字的底边不够：粗体小字"checked on 6a"（1040 表第 1 页右栏）的底边三行里黑到八成四，隔着词距断开 0.4 个字高；断断续续、
+    // 有缺口的横线也不算（Part II 第 1 行下面那道线黑九成、缺口半个字高，与 1.4.15 一样不在这里拦）
+    const gapMax = Math.max(2, Math.round(0.15 * hPx));
+    const wide = (rr: number) => {
+      let n = 0, cur = 0, started = false;
+      for (let c = lo; c <= hi; c++) {
+        if (dark(c, rr - 1) || dark(c, rr) || dark(c, rr + 1)) {
+          if (started && cur > gapMax) return false;
+          n++; cur = 0; started = true;
+        } else cur++;
+      }
+      return n >= 0.95 * (hi - lo + 1);
+    };
+    const depth = Math.max(2, Math.round(0.3 * hPx)), thin = Math.max(3, Math.round(0.25 * hPx));
+    for (let rr = Math.min(r0, py(u.y1)) - depth; rr <= Math.max(r1, py(d.y0)) + depth; rr++) {
+      if (rr >= r0 && rr <= r1) continue;
+      if (wide(rr) && !wide(rr - thin - 1) && !wide(rr + thin + 1)) return true;
     }
     return false;
   };
@@ -2928,9 +2960,9 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
         }
       }
     }
-    return { blocks: out, background: colorBackground(color, data, erase, inBlock, w, h) };
+    return { blocks: out, background: colorBackground(color, data, erase, inBlock, w, h), figures, form: formPage };
   }
-  return { blocks: out, background: encodePngBits(w, h, cleared) };
+  return { blocks: out, background: encodePngBits(w, h, cleared), figures, form: formPage };
 
   function ruleLetters(rows: (Ln & { block: number })[], now: Uint8Array): { block: number; pixels: number[]; band: Ln }[] {
     const longPx = Math.max(6, Math.round((1.5 * hMed / bw) * w));

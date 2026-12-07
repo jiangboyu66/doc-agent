@@ -11,6 +11,8 @@ import { crc32 } from "../../documents/docx/zip.js";
 import { symbolChar } from "../../documents/docx/symbolFont.js";
 import { isSafeFamily, isSmallCapsFont, parseFontName, measureWord, type FontInfo } from "./fonts.js";
 import { deskewPixels, printInk, skewOf, splitScan, type ScanSplit } from "./scanLayer.js";
+/** 黑白扫描页歪到多少度才转正（见下，1.4.16） */
+const MONO_DESKEW_MIN = 0.5;
 
 export { parseFontName };
 
@@ -1179,6 +1181,24 @@ async function extractPage(page: any, index: number, OPS: any, Util: any, opts: 
     }
     scanned = { gray: ink, box: colorPage.box, image: colorPage.image };
     colorScan = { data: pixels.data, ch: pixels.ch };
+  }
+  // 黑白的整页扫描也先转正（1.4.16）：只有彩色扫描转正过（1.4.5）。分块时一行字、一道横线、一道竖线都按像素行、像素列量：
+  // 1988 年 Form 4562 歪了 1.4°、Schedule C 歪了 1.75°，一道 400 pt 的横线左右两端差出 50 个像素，
+  // 没有一行像素量得出整道横线，隔着横线的表单行（第 2–5 行、第 8–9 行）并成一块，译文压着横线；竖线也没有一列量得出四分之一页高，
+  // 整页没认成表单，碰着框线的字母（"Amort"、"rcentage"）留在底图上（2026-12-07 会话 0fa90e58）。
+  // 1040 表两页只歪 0.3–0.4°，原来的容差够用：不到半度的不转，与原来一样
+  if (scanned && !colorScan && opts.scanBlocks && !model.spans.some((sp) => sp.text.trim())) {
+    const g = scanned.gray, skew = skewOf(g);
+    if (Math.abs(skew) >= MONO_DESKEW_MIN) {
+      const turned = deskewPixels({ data: g.data, w: g.w, h: g.h, ch: 1 }, skew);
+      // 黑白两值的扫描（1 位图）转正后仍是两值：插值出来的灰边按分块认墨迹的一半灰度归黑归白。留着灰边，底图与块图存成
+      // PNG 压不小（Schedule C 一页 0.2 MB 变 1.3 MB），分块也只认得一半灰度以下的墨迹
+      let grey = 0, seen = 0;
+      for (let i = 0; i < g.data.length; i += 97) { seen++; if (g.data[i] !== 0 && g.data[i] !== 255) grey++; }
+      if (grey <= 0.001 * seen) for (let i = 0; i < turned.data.length; i++) turned.data[i] = turned.data[i] < 128 ? 0 : 255;
+      scanned = { ...scanned, gray: { data: turned.data, w: turned.w, h: turned.h } };
+      model.deskewed = Math.round(skew * 100) / 100;
+    }
   }
   if (scanned) {
     const split = splitScan(scanned.gray, scanned.box, model.spans.map((sp) => ({ x0: sp.x0, y0: sp.top, x1: sp.x1, y1: sp.bottom, text: sp.text, baseline: sp.baseline, size: sp.size })), { blocks: opts.scanBlocks, color: colorScan });
