@@ -1597,6 +1597,29 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
     }
     return false;
   };
+  // 左右两段之间隔着一道竖线，竖线可以略斜（1.4.19）：拍照的页面不平，表格的竖线在两行高的范围里斜出三四个像素，没有一列
+  // 像素八成是墨迹，wallBetween 量不出（ABB 登记摘录）。上下范围分成四截，每截里都有一列（连同左右各一列）八成以上是墨迹，
+  // 相邻两截找到的列相差不过三个像素。只看两段之间的空隙：两段左右有重叠的不算
+  const ruledApart = (a: Box, b: Box) => {
+    const [l, r] = a.x1 <= b.x0 ? [a, b] : [b, a];
+    const c0 = px(l.x1) + 1, c1 = px(r.x0) - 1;
+    if (c1 < c0) return false;
+    const top = py(Math.min(a.y0, b.y0)), bottom = py(Math.max(a.y1, b.y1));
+    if (bottom - top + 1 < 8) return false;
+    const step = (bottom - top + 1) / 4;
+    let prev: number[] | undefined;
+    for (let k = 0; k < 4; k++) {
+      const r0 = Math.round(top + k * step), r1 = Math.round(top + (k + 1) * step) - 1, cols: number[] = [];
+      for (let c = c0; c <= c1; c++) {
+        let n = 0;
+        for (let rr = r0; rr <= r1; rr++) if (dark(c - 1, rr) || dark(c, rr) || dark(c + 1, rr)) n++;
+        if (n >= 0.8 * (r1 - r0 + 1)) cols.push(c);
+      }
+      if (!cols.length || (prev && !cols.some((c) => prev!.some((q) => Math.abs(c - q) <= 3)))) return false;
+      prev = cols;
+    }
+    return true;
+  };
   // 1.4.16：横线正贴着上一行的下沿、或碰着下一行的字时，行框里靠边的几行像素也看（上一行下沿往上、下一行上沿往下三成字高）：
   // 那一行像素是一道干净的横线（见 wide）、又是细细一道（上下隔着四分之一个字高就不黑了），是横线。1988 年 Form 4562：
   // "Section B.—Depreciation"的下沿就压在表格的上边线上，标题与下面(c)栏的表头并成一块，译文压着线。
@@ -2296,8 +2319,10 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
       if (formPage && l.x0 - b.x0 > Math.max(6 * hMed, 0.25 * (b.x1 - b.x0)) &&
         (Math.abs(l.x0 + l.x1 - b.x0 - b.x1) > 4 * hMed || l.x1 - l.x0 < 0.25 * (b.x1 - b.x0))) continue;
       const ov = Math.min(l.x1, p.x1) - Math.max(l.x0, p.x0);
-      // 表单页：有行号的一行（"24 Reimbursed …"）不接左边一截分节标题（"Adjustments"断下的"nts"）当首行缩进的续行
-      if (indentedFirst(b, p, l) && !ruleUnder(p, l) && !(formPage && p.labelled)) {
+      // 表单页：有行号的一行（"24 Reimbursed …"）不接左边一截分节标题（"Adjustments"断下的"nts"）当首行缩进的续行。
+      // 整行在左边、隔着表格竖线的也不是续行（1.4.19）：ABB 登记摘录备注一栏，左边编号栏里下一条记录的编号“1”接在上一条
+      // 记录后面当了续行，块跨过竖线、盖住了编号栏，又往下够到了再下一条（2026-12-09 会话 60464e6d）
+      if (indentedFirst(b, p, l) && !ruleUnder(p, l) && !(formPage && p.labelled) && !ruledApart(l, p)) {
         if (ov + p.x1 > bestOv) { best = b; bestOv = ov + p.x1; }
         continue;
       }
@@ -2355,6 +2380,60 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
     host.x0 = Math.min(host.x0, b.x0); host.x1 = Math.max(host.x1, b.x1);
     host.y0 = Math.min(host.y0, b.y0); host.y1 = Math.max(host.y1, b.y1);
     blocks.splice(i, 1);
+  }
+  // 表格一栏里一条一条的记录（1.4.19）：左边隔着竖线的一栏是每条记录的编号（不过三个字形，与这条记录的首行同一基线），
+  // 编号对着的行各起一块。2026-12-09 会话 60464e6d 的 ABB 登记摘录（照片，一页的表格没有横线隔开各条）：备注一栏 13 条记录
+  // 并成一块 36 行，右边日期一栏 31 行（各有编号）并成一块，译文按段落排进块里，与左边的编号对不上行。
+  // 编号一栏里还有对不着任何一行字的编号（诉状纸左边每行一个的行号，空行、标题旁边也有）时不拆：那是行号，不是记录的编号。
+  // 表单页另有按行号拆行的规则，不走这里
+  if (!formPage) {
+    const lineOf = new Map<number, Ln>(), blockOf = new Map<Ln, Bk>();
+    for (const b of blocks) for (const l of b.lines) { blockOf.set(l, b); for (const it of l.items) lineOf.set(it.id, l); }
+    const allLines = blocks.flatMap((b) => b.lines.filter((l) => !speck(l)));
+    const labelSized = (g: Box & { id: number }) => g.y1 - g.y0 >= 0.5 * hLetter && g.y1 - g.y0 <= 1.6 * hLetter && (lineOf.get(g.id)?.items.length ?? 0) <= 3;
+    const rowLabel = (b: Bk, l: Ln) => {
+      const base = centre(l);
+      const near = glyphs.filter((g) => {
+        const host = lineOf.get(g.id);
+        return (!host || blockOf.get(host) !== b) && labelSized(g) && g.x1 <= l.x0 - 0.2 * hMed && g.x1 >= l.x0 - 6 * hMed && Math.abs(g.y1 - base) <= 0.35 * hMed;
+      });
+      if (!near.length || near.length > 3) return undefined;
+      const right = near.reduce((a, g) => (g.x1 > a.x1 ? g : a));
+      const first = l.items.reduce((a, it) => (it.x0 < a.x0 ? it : a));
+      if (!wallBetween(right, first)) return undefined;
+      return { x0: Math.min(...near.map((g) => g.x0)), x1: right.x1, y1: base };
+    };
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      const b = blocks[i];
+      const own = b.lines.filter((l) => !speck(l)).sort((x, y) => centre(x) - centre(y));
+      if (own.length < 3) continue;
+      const labels = own.map((l) => rowLabel(b, l));
+      const at = own.map((_, k) => k).filter((k) => labels[k]);
+      if (at.length < 2 || !at.some((k) => k > 0)) continue;
+      // 编号一栏：各个编号的左右范围（放宽一个字高），整页这一栏里成编号大小的字形按基线分行，对不着任何一行字的算行号
+      const lx0 = Math.min(...at.map((k) => labels[k]!.x0)) - hMed, lx1 = Math.max(...at.map((k) => labels[k]!.x1)) + hMed;
+      const strip = glyphs.filter((g) => labelSized(g) && (g.x0 + g.x1) / 2 >= lx0 && (g.x0 + g.x1) / 2 <= lx1).sort((a, c) => a.y1 - c.y1);
+      const stripRows: number[] = [];
+      for (const g of strip) if (!stripRows.length || g.y1 - stripRows[stripRows.length - 1] > 0.35 * hMed) stripRows.push(g.y1);
+      const orphans = stripRows.filter((y) => !allLines.some((l) => l.x0 > lx1 - hMed && Math.abs(centre(l) - y) <= 0.35 * hMed)).length;
+      if (orphans >= 2 && orphans >= 0.2 * stripRows.length) continue;
+      const pieces: Bk[] = [];
+      for (const [k, l] of own.entries()) {
+        if (k === 0 || labels[k]) pieces.push({ lines: [], x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity });
+        pieces[pieces.length - 1].lines.push(l);
+      }
+      // 碎墨迹归到基线最近的一块
+      for (const l of b.lines.filter((x) => speck(x))) {
+        const c = centre(l);
+        const host = pieces.reduce((a, p) => (Math.min(...p.lines.map((x) => Math.abs(centre(x) - c))) < Math.min(...a.lines.map((x) => Math.abs(centre(x) - c))) ? p : a));
+        host.lines.push(l);
+      }
+      for (const p of pieces) {
+        p.lines.sort((x, y) => centre(x) - centre(y));
+        for (const l of p.lines) { p.x0 = Math.min(p.x0, l.x0); p.y0 = Math.min(p.y0, l.y0); p.x1 = Math.max(p.x1, l.x1); p.y1 = Math.max(p.y1, l.y1); }
+      }
+      blocks.splice(i, 1, ...pieces);
+    }
   }
   const keep = blocks.filter((b) => {
     const items = b.lines.reduce((n, l) => n + l.items.length, 0);
@@ -3355,6 +3434,72 @@ export function printInk(pixels: { data: Uint8Array | Uint8ClampedArray; w: numb
     out[i] = r - Math.max(g, b) > 50 ? Math.max(r, g, b) : Math.round(0.299 * r + 0.587 * g + 0.114 * b);
   }
   return { data: out, w, h };
+}
+
+/**
+ * 拍照或灰度扫描的页上笔画浅的字（1.4.19）：拆块按灰度 128 认墨迹，笔画灰到 130–150 的字（2026-12-09 会话 60464e6d，
+ * 用手机拍的 ABB 登记摘录：页眉、表头的细字）在 128 处断成一粒粒的碎点，碎点不到 1.3 pt 当成噪点丢掉，剩下的笔画连不成字，
+ * 这些字既不进块，也不算附图，留在底图上没有翻译。这种页的灰度直方图在墨迹与纸色之间的分界（Otsu 阈值）高出 128 一大截，
+ * 按 128 二值化时的碎点（不过 2×2 像素的连通块）比按分界二值化时多出几倍。三条都满足才算：
+ *   - 分界在 170 以上（黑白扫描、1 位图没有中间灰度，分界是 0；彩色签署页的分界在 146–168）；
+ *   - 按 128 二值化有 300 个以上连通块（有成页的字），其中一成以上是碎点；
+ *   - 碎点比按分界二值化多出三倍以上（彩色签署页的淡紫底纹在分界处反而碎得更多）。
+ * 返回分界与取墨迹的灰度上限（分界的 0.92 倍）；不是这种页返回 undefined
+ */
+export function faintInk(ink: { data: Uint8Array | Uint8ClampedArray; w: number; h: number }): { otsu: number; cut: number } | undefined {
+  const { data, w, h } = ink;
+  const hist = new Float64Array(256);
+  for (let i = 0; i < w * h; i++) hist[data[i]]++;
+  let sum = 0;
+  for (let v = 0; v < 256; v++) sum += v * hist[v];
+  let w0 = 0, m0 = 0, best = -1, otsu = 0;
+  for (let t = 0; t < 255; t++) {
+    w0 += hist[t]; m0 += t * hist[t];
+    const w1 = w * h - w0;
+    if (!w0 || !w1) continue;
+    const d = m0 / w0 - (sum - m0) / w1, v = w0 * w1 * d * d;
+    if (v > best) { best = v; otsu = t; }
+  }
+  if (otsu < 170) return undefined;
+  const at128 = speckCount(data, w, h, 128);
+  if (at128.n < 300 || at128.tiny < 0.1 * at128.n) return undefined;
+  const atOtsu = speckCount(data, w, h, otsu);
+  if (at128.tiny < 3 * Math.max(1, atOtsu.tiny)) return undefined;
+  return { otsu, cut: Math.round(0.92 * otsu) };
+}
+
+/** 把 faintInk 找出的浅笔画加深：灰度在 cut 以下的压到 128 以下（拆块认作墨迹），cut 到分界之间的挪到 128 到分界之间，分界以上（纸色）不动 */
+export function darkenFaint(data: Uint8Array, faint: { otsu: number; cut: number }): void {
+  const { otsu, cut } = faint, lut = new Uint8Array(256);
+  for (let v = 0; v < 256; v++) lut[v] = v < cut ? Math.floor((v * 127) / cut) : v < otsu ? Math.round(128 + ((v - cut) * (otsu - 128)) / (otsu - cut)) : v;
+  for (let i = 0; i < data.length; i++) data[i] = lut[data[i]];
+}
+
+/** 灰度低于 thr 的像素按八邻接连成的块数，与其中外接框不过 2×2 像素的碎点数 */
+function speckCount(data: Uint8Array | Uint8ClampedArray, w: number, h: number, thr: number): { n: number; tiny: number } {
+  const seen = new Uint8Array(w * h), stack = new Int32Array(w * h);
+  let n = 0, tiny = 0;
+  for (let s = 0; s < w * h; s++) {
+    if (seen[s] || data[s] >= thr) continue;
+    let top = 0, x0 = w, x1 = -1, y0 = h, y1 = -1;
+    seen[s] = 1; stack[top++] = s;
+    while (top) {
+      const i = stack[--top], x = i % w, y = (i - x) / w;
+      x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = y + dy;
+        if (ny < 0 || ny >= h) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx, j = ny * w + nx;
+          if (nx < 0 || nx >= w || seen[j] || data[j] >= thr) continue;
+          seen[j] = 1; stack[top++] = j;
+        }
+      }
+    }
+    n++;
+    if (x1 - x0 < 2 && y1 - y0 < 2) tiny++;
+  }
+  return { n, tiny };
 }
 
 /** 成行的字形：相邻（间距不超过约一个字）且对齐的字形连成一行；数长度 ≥ 150 pt、至少 12 个字形的行，横竖都算 */

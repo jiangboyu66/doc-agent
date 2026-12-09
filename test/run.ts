@@ -3903,6 +3903,45 @@ await test("正文里画出来的填写线（fill-lines-text.pdf，2026-12-07 �
   assert(texts.some((t) => /^Name:\s*_{20,}$/.test(t)) && texts.some((t) => /^Title:\s*_{20,}$/.test(t)), `Name、Title 各一段：${show}`);
 });
 
+await test("拍照的登记摘录（scan-photo-register.pdf，2026-12-09 会话 60464e6d ABB 登记摘录）：按 72 dpi 存的整页照片缩到 A4；浅灰的笔画加深后拆块，不算表单；标题一行一块，页眉、表头的浅灰标签都在块里；备注一栏按左边的编号每条一块，日期一栏每行一块；不分块时照旧", async () => {
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
+  const pdf = await fixture("scan-photo-register.pdf");
+  const [page] = await extractPdf(pdf, { scanBlocks: true });
+  eq(page.rescaled?.paper, "A4", `缩到 A4：${JSON.stringify(page.rescaled)}`);
+  assert(Math.abs(page.width - 595.3) < 1 && Math.abs(page.height - 834.9) < 1, `页面 ${page.width.toFixed(1)}×${page.height.toFixed(1)} pt`);
+  assert((page.faintInk ?? 0) >= 150, `浅笔画加深：${page.faintInk}`);
+  eq(page.scan?.textBlocks?.form, false, "不算表单");
+  const [plain] = await extractPdf(pdf);
+  assert(!plain.rescaled && !plain.faintInk && Math.abs(plain.width - 1980) < 1, `不分块时照旧：${plain.width} pt`);
+  const { data, report } = await pdfToDocx(pdf, { mode: "flow", scanBlocks: true });
+  assert(report.scanPages?.blocks?.includes(1), `按原位置分块：${JSON.stringify(report.scanPages)}`);
+  assert(report.notes.some((n) => /27\.5×38\.6 英寸.*A4/.test(n)), `说明里讲了缩到 A4：${report.notes.join(" / ")}`);
+  const xml = docXml(data);
+  assert(/<w:pgSz w:w="1190[0-9]" w:h="16[67][0-9]{2}"/.test(xml), `Word 页面是 A4 宽：${/<w:pgSz[^>]*>/.exec(xml)?.[0]}`);
+  const blocks = boxesOf(xml, "pdf2word-block 1.");
+  const at = (x0: number, x1: number, y0: number, y1: number) => blocks.filter((b) => b.x + b.w / 2 >= x0 && b.x + b.w / 2 <= x1 && b.y >= y0 && b.y <= y1).sort((a, b) => a.y - b.y);
+  const title = at(150, 450, 30, 60);
+  eq(title.length, 1, "标题一块");
+  eq(title[0].info.lines, 1, "标题一行");
+  assert(title[0].w >= 250, `标题整行在块里：${title[0].w.toFixed(1)} pt`);
+  eq(at(40, 555, 72, 86).length, 3, "页眉三个浅灰标签各在块里");
+  eq(at(40, 555, 128, 142).length, 5, "表头五个浅灰标签各在块里");
+  // 备注一栏：六条记录，各条之间没有空行，各条的首行与左边的编号同一基线
+  const remarks = at(150, 390, 148, 520);
+  const lines = [1, 2, 1, 3, 1, 2];
+  eq(remarks.length, lines.length, `备注一栏每条一块：${remarks.map((b) => `${b.y.toFixed(1)}/${b.info.lines}`).join(" ")}`);
+  let y = 152;
+  for (const [k, b] of remarks.entries()) {
+    assert(Math.abs(b.y - y) <= 2.5, `第 ${k + 1} 条从编号那一行起：${b.y.toFixed(1)} pt，应为 ${y}`);
+    eq(b.info.lines, lines[k], `第 ${k + 1} 条的行数`);
+    y += lines[k] * 12.5;
+  }
+  const dates = at(418, 555, 148, 300);
+  eq(dates.length, 7, `日期一栏每行一块：${dates.map((b) => `${b.y.toFixed(1)}/${b.info.lines}`).join(" ")}`);
+  assert(dates.every((b, k) => b.info.lines === 1 && Math.abs(b.y - (152 + 12.5 * k)) <= 2.5), "每块一行，与左边的编号对齐");
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);
 if (failed.length) {

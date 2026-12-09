@@ -297,6 +297,10 @@ export async function pdfToDocx(buf: Buffer, opts: { engine?: PdfEngine; title?:
     if (text.length || picture.length || unread.length) scanPages = { text, picture, unread, ...(unknown.length ? { unknown } : {}), ...(blockPages.length ? { blocks: blockPages } : {}) };
     const reoriented = pages.filter((pg) => pg.reoriented).map((pg) => pg.index + 1);
     if (reoriented.length) notes.push(`第 ${formatPageRange(reoriented)} 页的扫描图与页面横竖不一致、比页面大（PDF 阅读器里这几页显示不全）：按扫描图的完整大小和方向转换。`);
+    for (const pg of pages.filter((p) => p.rescaled)) {
+      const r = pg.rescaled!;
+      notes.push(`第 ${pg.index + 1} 页是一张没存分辨率的整页照片，页面有 ${r.inches[0]}×${r.inches[1]} 英寸（比 Word 能排的 22 英寸还大）：整页等比缩到 ${r.paper} 纸上转换。`);
+    }
     if (allScan && blockPages.length) {
       const rest = unread.filter((n) => !blockPages.includes(n));
       allScanNote = "这份 PDF 几乎没有可提取的文字，是扫描件。" + [

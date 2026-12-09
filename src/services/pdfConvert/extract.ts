@@ -10,7 +10,7 @@ import zlib from "node:zlib";
 import { crc32 } from "../../documents/docx/zip.js";
 import { symbolChar } from "../../documents/docx/symbolFont.js";
 import { isSafeFamily, isSmallCapsFont, parseFontName, measureWord, type FontInfo } from "./fonts.js";
-import { deskewPixels, printInk, skewOf, splitScan, type ScanSplit } from "./scanLayer.js";
+import { darkenFaint, deskewPixels, faintInk, printInk, skewOf, splitScan, type ScanSplit } from "./scanLayer.js";
 /** 黑白扫描页歪到多少度才转正（见下，1.4.16） */
 const MONO_DESKEW_MIN = 0.5;
 
@@ -177,6 +177,10 @@ export interface PageModel {
   layeredScan?: boolean;
   /** 彩色的整页扫描按印刷墨迹拆块（1.4.5）前转正的角度（°，字行往右上方斜为正）；没转的不出现 */
   deskewed?: number;
+  /** 页面比纸大得多的整页照片（1.4.19）：整页等比缩到 A4 或 Letter 纸上的比例与纸名；没缩的不出现 */
+  rescaled?: { scale: number; paper: "A4" | "Letter"; inches: [number, number] };
+  /** 拍照、灰度扫描的页上笔画浅的字（1.4.19）：拆块前取墨迹的灰度上限（见 faintInk）；没加深的不出现 */
+  faintInk?: number;
 }
 
 type M = [number, number, number, number, number, number];
@@ -1166,6 +1170,22 @@ async function extractPage(page: any, index: number, OPS: any, Util: any, opts: 
       scanned = { gray: lone.gray, box: { x0: im.x0, y0: im.y0, x1: im.x1, y1: im.y1 }, image: im };
     }
   }
+  // 页面大得不像纸的整页照片（1.4.19）：没存分辨率的照片、截图按每英寸 72 像素放进 PDF，一张 1980×2777 像素的照片成了
+  // 27.5×38.6 英寸的一页（2026-12-09 会话 60464e6d，ABB 登记摘录）。拆块按磅数认字形（长宽超过 30 pt 的算图形、不到 1.3 pt 的
+  // 算噪点），这页上的字有二三十磅高，一大半认成了图形，留在底图上没有翻译；Word 的页面也最大只有 22 英寸。页上只有这一张
+  // 整页图、没有文字和矢量图形，页面的长边超过 22 英寸、图的分辨率不到每英寸 100 像素时，按页面的宽高比取 A4 或 Letter 纸，
+  // 整页等比缩到纸上（图的像素不变）。印成大幅面的图纸按 150 dpi 以上扫描，不受影响
+  const sheet = scanned ?? (colorPage && !colorPage.swapped ? colorPage : null);
+  if (sheet && opts.scanBlocks && model.images.length === 1 && !model.spans.some((sp) => sp.text.trim()) && !model.paths.length && !model.segs.length && !model.fills.length && !model.masks.length) {
+    const fit = paperFit(model.width, model.height, sheet.image);
+    if (fit) {
+      const inches: [number, number] = [Math.round((model.width / 72) * 10) / 10, Math.round((model.height / 72) * 10) / 10];
+      for (const b of [sheet.box, sheet.image]) { b.x0 *= fit.scale; b.y0 *= fit.scale; b.x1 *= fit.scale; b.y1 *= fit.scale; }
+      model.width *= fit.scale;
+      model.height *= fit.scale;
+      model.rescaled = { scale: Math.round(fit.scale * 1000) / 1000, paper: fit.paper, inches };
+    }
+  }
   // 彩色的整页扫描（2026-12-03 Series B 认购协议第 33、34 页：淡紫色底、红色印章压着公司名、蓝黑签名的签署页）：原来只有
   // 单通道的扫描图拆块，彩色的整页保留、标成 unknown，调用方识别文字后整页图换成段落，签名、印章只剩
   // “〔手写签名：无法辨认〕”“〔印章：…〕”，看不出签了没有。要求分块、没有文字层也没有叠层蒙版时，按印刷墨迹的灰度（printInk：
@@ -1175,10 +1195,17 @@ async function extractPage(page: any, index: number, OPS: any, Util: any, opts: 
     // 歪着扫的（手放的签署页常歪一两度）先转正：歪得多了，一行字的两半连不成一行，一句话拆成两块分开翻译
     let pixels = colorPage.pixels;
     let ink = printInk(pixels);
+    // 拍照的页上笔画浅的字先加深（1.4.19，见 faintInk）：只改拆块看的墨迹灰度，彩色底图、块里的原图照旧
+    const faint = faintInk(ink);
+    if (faint) {
+      darkenFaint(ink.data, faint);
+      model.faintInk = faint.cut;
+    }
     const skew = skewOf(ink);
     if (skew) {
       pixels = deskewPixels(pixels, skew);
       ink = printInk(pixels);
+      if (faint) darkenFaint(ink.data, faint);
       model.deskewed = Math.round(skew * 100) / 100;
     }
     scanned = { gray: ink, box: colorPage.box, image: colorPage.image };
@@ -1220,6 +1247,21 @@ async function extractPage(page: any, index: number, OPS: any, Util: any, opts: 
     }
   }
   return model;
+}
+
+/**
+ * 页面比纸大得多的整页照片缩到哪种纸上（1.4.19，见 extractPage）：页面的长边超过 22 英寸（Word 页面的上限）、整页图的分辨率
+ * 不到每英寸 100 像素时，按宽高比取 A4（1:1.414）或 Letter（1:1.294）中相近的一种，返回整页等比缩到纸上的比例；横放的页取横放的纸
+ */
+function paperFit(width: number, height: number, image: ImageBox): { scale: number; paper: "A4" | "Letter" } | undefined {
+  const long = Math.max(width, height), short = Math.min(width, height);
+  if (long <= 22 * 72 || !image.pxW || !image.pxH) return undefined;
+  const dpi = Math.max(image.pxW / ((image.x1 - image.x0) / 72), image.pxH / ((image.y1 - image.y0) / 72));
+  if (dpi >= 100) return undefined;
+  const papers = [{ paper: "A4" as const, short: 595.28, long: 841.89 }, { paper: "Letter" as const, short: 612, long: 792 }];
+  const r = short / long;
+  const p = papers.reduce((a, q) => (Math.abs(q.short / q.long - r) < Math.abs(a.short / a.long - r) ? q : a));
+  return { scale: Math.min(p.short / short, p.long / long), paper: p.paper };
 }
 
 /**
