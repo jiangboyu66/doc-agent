@@ -161,7 +161,7 @@ const MAX_PIECES = 400;
  * 拆开一张铺满页面的灰度位图。gray：每像素 1 字节（< 128 为墨迹），行从上到下；box：位图在页面上的位置（pt，y 向下）。
  * texts：页面上的文字片段。返回 null：不是黑白线条图，或文字与墨迹的关系说不清（一部分字下有墨迹、一部分没有）。
  */
-export function splitScan(gray: Gray, box: Box, texts: TextBox[], opts: { blocks?: boolean; color?: { data: Uint8Array | Uint8ClampedArray; ch: 1 | 3 | 4 } } = {}): ScanSplit | null {
+export function splitScan(gray: Gray, box: Box, texts: TextBox[], opts: { blocks?: boolean; color?: { data: Uint8Array | Uint8ClampedArray; ch: 1 | 3 | 4 }; faint?: { otsu: number; cut: number } } = {}): ScanSplit | null {
   const { w, h, data } = gray;
   const bw = box.x1 - box.x0, bh = box.y1 - box.y0;
   if (w < 200 || h < 200 || bw <= 0 || bh <= 0) return null;
@@ -579,7 +579,7 @@ export function splitScan(gray: Gray, box: Box, texts: TextBox[], opts: { blocks
     }
   }
   if (opts.blocks && (bare || separate) && looksLikeText(split, true)) {
-    const blocks = scanTextBlocks(gray, box, f, gw, label, comps, kept.filter((it) => !(it.kind === "glyph" && inText(it))), graphicBoxes, rules, opts.color);
+    const blocks = scanTextBlocks(gray, box, f, gw, label, comps, kept.filter((it) => !(it.kind === "glyph" && inText(it))), graphicBoxes, rules, opts.color, opts.faint);
     if (blocks) split.textBlocks = blocks;
   }
   if (separate) split.separateText = true;
@@ -713,7 +713,7 @@ export function traceRules(data: ArrayLike<number>, w: number, h: number, box: B
 function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint16Array,
   comps: Array<{ c0: number; r0: number; c1: number; r1: number; n: number }>,
   kept: Array<Box & { kind: "glyph" | "graphic"; n: number; id: number }>, graphicBoxes: Box[], rules: Box[],
-  color?: { data: Uint8Array | Uint8ClampedArray; ch: 1 | 3 | 4 }): ScanSplit["textBlocks"] {
+  color?: { data: Uint8Array | Uint8ClampedArray; ch: 1 | 3 | 4 }, faint?: { otsu: number; cut: number }): ScanSplit["textBlocks"] {
   const { w, h, data } = gray;
   const bw = box.x1 - box.x0, bh = box.y1 - box.y0;
   // 表单页把碰着字的横线拆开时会添上连通块（见下），连通块的个数在那之后再定
@@ -1794,9 +1794,14 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
   // 上下排成一长条。整条不分块，留在图上交给图片翻译；拆成零碎的小块，识别出来也是横着的碎字
   // 竖排的字一个挨一个（字距、词距都不到 1.5 个字高）；一列项目符号、表格里一列一位数的行，上下隔着一两行，不是竖排的字
   // （图 8 表里左边一列 8 个"•"被当成竖排的字整列去掉，项目符号留在底图上，被下一块的块图盖住，2026-11-27）
+  // 只去掉竖排的一条里挨着别的成员的行（1.4.22）：一条的范围按整组的上下两端取，同一竖列里远远隔开的一个短行也落在范围里。
+  // ABB 登记摘录（2026-12-11 会话 6efe8934）：右栏"Ref"一列的编号排成一长条，页眉转移栏里的"to:"正好在这一列的上方、隔着
+  // 八个字高，整组的间距按中位数算仍够近，"to:"跟着编号一起当成竖排的字去掉，留在底图上没有译。竖排的字一个挨一个，每个成员
+  // 上下都有近邻；两个字形的一行、离它最近的成员也在四个字高（又不到整组间距中位数的三倍）以外的，不是这一条里的字，照常成行。
+  // 只有一个字形的照旧去掉：单独的编号、线头这类，成行后各成一块，多出无用的识别（ABB 上"Ref"一栏隔得远的两个"1"）
   {
     const singles = lines.filter((l) => l.items.length <= 2).sort((a, b) => a.x0 + a.x1 - b.x0 - b.x1);
-    const bands: Box[] = [];
+    const bands: Array<Box & { members: Ln[]; lone: Ln[]; reach: number }> = [];
     for (let i = 0; i < singles.length;) {
       const cx = (singles[i].x0 + singles[i].x1) / 2;
       let j = i;
@@ -1804,11 +1809,19 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
       const group = singles.slice(i, j).sort((a, b) => a.y0 - b.y0);
       const y0 = Math.min(...group.map((l) => l.y0)), y1 = Math.max(...group.map((l) => l.y1));
       const gaps = group.slice(1).map((l, k) => l.y0 - group[k].y1);
-      if (group.length >= 6 && y1 - y0 >= 60 && median(gaps) <= 1.5 * hMed) bands.push({ x0: Math.min(...group.map((l) => l.x0)) - 1, y0: y0 - 1, x1: Math.max(...group.map((l) => l.x1)) + 1, y1: y1 + 1 });
+      if (group.length >= 6 && y1 - y0 >= 60 && median(gaps) <= 1.5 * hMed) {
+        const reach = Math.max(4 * hMed, 3 * median(gaps));
+        const near = (k: number) => (k > 0 && gaps[k - 1] <= reach) || (k < group.length - 1 && gaps[k] <= reach);
+        bands.push({ x0: Math.min(...group.map((l) => l.x0)) - 1, y0: y0 - 1, x1: Math.max(...group.map((l) => l.x1)) + 1, y1: y1 + 1,
+          members: group.filter((l, k) => near(k) || l.items.length < 2), lone: group.filter((l, k) => !near(k) && l.items.length >= 2), reach });
+      }
       i = j;
     }
+    // 落在一条范围里的别的行（竖排的字里横着并排三个以上字形的一行）仍随这一条去掉，只要上下有成员挨着
+    const inBand = (l: Ln, b: (typeof bands)[number]) => l.x0 >= b.x0 && l.x1 <= b.x1 && l.y0 >= b.y0 && l.y1 <= b.y1 && !b.lone.includes(l) &&
+      (b.members.includes(l) || b.members.some((m) => Math.max(m.y0 - l.y1, l.y0 - m.y1) <= b.reach));
     // 表单页上一列行号（"34""35""36"…）也是这个样子，不是竖排的字
-    if (bands.length && !formPage) lines = lines.filter((l) => !bands.some((b) => l.x0 >= b.x0 && l.x1 <= b.x1 && l.y0 >= b.y0 && l.y1 <= b.y1));
+    if (bands.length && !formPage) lines = lines.filter((l) => !bands.some((b) => inBand(l, b)));
   }
   if (lines.length < 1) return undefined;
 
@@ -3188,6 +3201,99 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
       }
     }
   }
+  // 块图里的浅笔画（1.4.22）：块图原来只画灰度低于 128 的墨迹。拍照的页上笔画浅的字（faintInk）加深后，比分界浅一截的笔画
+  // 仍在 128 以上：小数点、斜杠、冒号的点整个不在块图里，逗号只剩头部像句点，i 上的点没了（2026-12-10 会话 60464e6d、
+  // 12-11 会话 6efe8934，ABB 登记摘录：只看块图识别时“CHF 2.50”读成“2 50”，“…615-2/a”读成“…615-2 a”）。ABB 上的小数点
+  // 最深处 173、大半在 185–210，纸色 254、分界 185：按分界取也只剩两三个像素。这类页上比纸色深出三成半（纸色到分界的距离，
+  // ABB 是 230 以下）、又不到墨迹的像素按八邻接连成片：
+  //   - 连着墨迹的（字的浅边、逗号的尾巴、挨着数字的小数点）：片里的墨迹只属于一块、不连着别的东西（表格线、别的块、没分块
+  //     的字）时归这一块；
+  //   - 不连墨迹的一小片（不到 1.2 个字高见方，四个像素以上，最深处比纸色深出六成）：中心落在某一块的某一行里（行的左右各
+  //     放宽六成字高，上下各放宽三成字高；行尾的句点、冒号也在里面），所在的格子里没有别的东西的墨迹，归这一块，块的范围
+  //     跟着扩大。
+  // 块图里按 128–200 的灰画上（原灰度按比例压深一些：块图要拼进识别用的图、缩小后再减色，太浅的灰点会变成白）；底图上块的范围
+  // 里比纸色深的浅灰本来就补成纸色（colorBackground）。黑白扫描、没有加深的页不经过这里，块图与原来逐字节相同
+  const faintOf = faint ? new Uint16Array(w * h) : undefined;
+  const faintBox = new Map<number, { x0: number; y0: number; x1: number; y1: number }>();
+  let faintTone = (v: number) => v;
+  if (faint && faintOf) {
+    const hist = new Uint32Array(256);
+    let sampled = 0;
+    for (let i = 0; i < w * h; i += 7) { hist[data[i]]++; sampled++; }
+    let paper = 255;
+    for (let v = 0, n = 0; v < 256; v++) { n += hist[v]; if (n >= sampled / 2) { paper = v; break; } }
+    const lim = Math.max(faint.otsu, Math.round(paper - 0.35 * (paper - faint.otsu))), deep = paper - 0.6 * (paper - faint.otsu);
+    faintTone = (v: number) => Math.min(200, Math.round(128 + ((v - 128) * 72) / Math.max(1, lim - 128)));
+    const perPt = w / bw;
+    const minBlob = Math.max(4, Math.round(0.3 * perPt * perPt)), capPx = 1.2 * hLetter * perPt;
+    const skipBlock = (k: number) => touchedBlocks.has(ordered[k - 1]) || fusedLabels.has(ordered[k - 1]);
+    const cellOwner = (i: number) => {
+      const x = i % w, lab = label[Math.floor((i - x) / w / f) * gw + ((x / f) | 0)];
+      return lab ? owner[lab] : -1;
+    };
+    const seen = new Uint8Array(w * h), stack = new Int32Array(w * h), light: number[] = [];
+    for (let start = 0; start < w * h; start++) {
+      if (seen[start] || data[start] >= lim) continue;
+      let top = 0, ink = 0, mine = 0, mixed = false, x0 = w, y0 = h, x1 = -1, y1 = -1, darkest = 255;
+      stack[top++] = start;
+      seen[start] = 1;
+      light.length = 0;
+      while (top) {
+        const i = stack[--top], x = i % w, y = (i - x) / w;
+        if (data[i] < 128) {
+          ink++;
+          // 墨迹归哪一块：从表格线上拆下来的字母按 letterOf，别的按所在格子的连通块；不归块的（线、图、没分块的字）算别的东西
+          const o = letterOf[i] || Math.max(0, cellOwner(i));
+          if (!o || (mine && o !== mine)) mixed = true;
+          else mine = o;
+        } else {
+          light.push(i);
+          if (data[i] < darkest) darkest = data[i];
+          if (x < x0) x0 = x;
+          if (x > x1) x1 = x;
+          if (y < y0) y0 = y;
+          if (y > y1) y1 = y;
+        }
+        for (let dy = -1; dy <= 1; dy++) {
+          const ny = y + dy;
+          if (ny < 0 || ny >= h) continue;
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = x + dx;
+            if (nx < 0 || nx >= w) continue;
+            const j = ny * w + nx;
+            if (!seen[j] && data[j] < lim) { seen[j] = 1; stack[top++] = j; }
+          }
+        }
+      }
+      if (!light.length) continue;
+      if (ink) {
+        if (!mixed && mine && !skipBlock(mine)) for (const i of light) faintOf[i] = mine;
+        continue;
+      }
+      if (light.length < minBlob || darkest >= deep || x1 - x0 + 1 > capPx || y1 - y0 + 1 > capPx) continue;
+      const pt = (cx: number, cy: number) => [box.x0 + (cx / w) * bw, box.y0 + (cy / h) * bh];
+      const [cx, cy] = pt((x0 + x1 + 1) / 2, (y0 + y1 + 1) / 2);
+      const k = ordered.findIndex((b) => b.lines.some((l) => cx >= l.x0 - 0.6 * hLetter && cx <= l.x1 + 0.6 * hLetter &&
+        cy >= l.y0 - 0.3 * hLetter && cy <= l.y1 + 0.3 * hLetter)) + 1;
+      if (!k || skipBlock(k) || light.some((i) => { const o = cellOwner(i); return o !== -1 && o !== k; })) continue;
+      // 细长的一小片顺着它的方向一个字高以内接着不归块的墨迹（表格线、框线）：是线浅了的一截，不是标点。拍照的表格里格线
+      // 常有一截浅的，紧挨着行尾的那截归进块图，识别会读成"l"或"|"（ABB 上没有这样的片；按同样的道理防着）
+      const bwPx = x1 - x0 + 1, bhPx = y1 - y0 + 1, reach = Math.round(hLetter * perPt);
+      const lineAt = (x: number, y: number) => x >= 0 && x < w && y >= 0 && y < h && data[y * w + x] < 128 && cellOwner(y * w + x) === 0;
+      let onRule = false;
+      if (bhPx >= 3 * bwPx) {
+        for (let d = 1; d <= reach && !onRule; d++) for (let x = x0 - 1; x <= x1 + 1 && !onRule; x++) onRule = lineAt(x, y0 - d) || lineAt(x, y1 + d);
+      } else if (bwPx >= 3 * bhPx) {
+        for (let d = 1; d <= reach && !onRule; d++) for (let y = y0 - 1; y <= y1 + 1 && !onRule; y++) onRule = lineAt(x0 - d, y) || lineAt(x1 + d, y);
+      }
+      if (onRule) continue;
+      for (const i of light) faintOf[i] = k;
+      const [px0, py0] = pt(x0, y0), [px1, py1] = pt(x1 + 1, y1 + 1);
+      const g = faintBox.get(k - 1);
+      faintBox.set(k - 1, g ? { x0: Math.min(g.x0, px0), y0: Math.min(g.y0, py0), x1: Math.max(g.x1, px1), y1: Math.max(g.y1, py1) }
+        : { x0: px0, y0: py0, x1: px1, y1: py1 });
+    }
+  }
   const letterBox = new Map<number, { x0: number; y0: number; x1: number; y1: number }>();
   for (let i = 0; i < w * h; i++) {
     if (!letterOf[i]) continue;
@@ -3215,8 +3321,10 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
     const full = !inCell || edge >= inCell.x1 - 1.5 * hLetter;
     const align: ScanTextBlock["align"] = centred.has(b) ? "center" : body.length >= 3 && ends >= 0.7 * (body.length - 1) && full ? "both" : "left";
     // 四周留一点空：框正好贴着字时，换成文字后最后一个字母可能折到下一行
-    const lb = letterBox.get(k), bx0 = Math.min(b.x0, lb?.x0 ?? b.x0), by0 = Math.min(b.y0, lb?.y0 ?? b.y0);
-    const bx1 = Math.max(b.x1, lb?.x1 ?? b.x1), by1 = Math.max(b.y1, lb?.y1 ?? b.y1);
+    // 不连墨迹的浅笔画（faintBox，见上）伸到块外的，块的范围也跟着扩大
+    const lb = letterBox.get(k), fb = faintBox.get(k);
+    const bx0 = Math.min(b.x0, lb?.x0 ?? b.x0, fb?.x0 ?? b.x0), by0 = Math.min(b.y0, lb?.y0 ?? b.y0, fb?.y0 ?? b.y0);
+    const bx1 = Math.max(b.x1, lb?.x1 ?? b.x1, fb?.x1 ?? b.x1), by1 = Math.max(b.y1, lb?.y1 ?? b.y1, fb?.y1 ?? b.y1);
     const x0 = Math.max(box.x0, bx0 - 1), y0 = Math.max(box.y0, by0 - 1), x1 = Math.min(box.x1, bx1 + 1.5), y1 = Math.min(box.y1, by1 + 1);
     const c0 = Math.max(0, Math.floor(((x0 - box.x0) / bw) * w)), c1 = Math.min(w, Math.ceil(((x1 - box.x0) / bw) * w));
     const r0 = Math.max(0, Math.floor(((y0 - box.y0) / bh) * h)), r1 = Math.min(h, Math.ceil(((y1 - box.y0) / bh) * h));
@@ -3233,7 +3341,7 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
           const o = owner[label[gr + (((c0 + x) / f) | 0)]];
           if (o === k + 1 || letterOf[i] === k + 1 ||
             (touchedHere && !(handHere && ((o > 0 && plainText(ordered[o - 1])) || inLabel(c0 + x, r0 + y))))) crop[y * pw + x] = data[i];
-        }
+        } else if (faintOf && faintOf[i] === k + 1) crop[y * pw + x] = faintTone(data[i]);
       }
     }
     // 行数不算单独成行的 i 上的点、上标（比半个字高还矮的行段）
@@ -3373,6 +3481,42 @@ function scanTextBlocks(gray: Gray, box: Box, f: number, gw: number, label: Uint
         const lines = (hy1 < hy0 ? 0 : hy1 - hy0 > thick ? 2 : 1) + (vx1 < vx0 ? 0 : vx1 - vx0 > thick ? 2 : 1);
         if (lines >= 2) continue;
         if ((hy1 >= hy0 && by1 - by0 + 1 <= thick) || (vx1 >= vx0 && bx1 - bx0 + 1 <= thick)) continue;
+        //   - 细细的一竖（一横），两头顺着它的方向都接着线、旁边没有贴着同方向的线（1.4.22）：是格线浅了、断开的一截，不是
+        //     字母。ABB 登记摘录（2026-12-11 会话 6efe8934）表头"Ref"右边那道竖线：上端浅了一截，上头碰着表头的横线，下头断断
+        //     续续地接到下一道横线，横竖都不够长、不算线条像素，当成"Ref"的末一个字母归进块图（原来是"Registered office"一行
+        //     先看到它、隔得远不收，按块的先后时有时无）。每一头：在它自己的宽度（高度）里一个字高以内走到线条像素，路上一半以上的
+        //     像素行（列）有墨迹（紧挨着的算接着）。碰着格线的细字母只有一头接着线；贴着竖线的字母（"lived"的 l、被竖线穿过的
+        //     D 的半边）旁边就是那道线，照旧是字母
+        {
+          const wide = bx1 - bx0 + 1, tall = by1 - by0 + 1, reach = Math.max(3, Math.round((hMed / bh) * h));
+          const vertical = wide <= 2 * thick && tall >= 3 * wide, horizontal = tall <= 2 * thick && wide >= 3 * tall;
+          const ruleIs = (x: number, y: number, kind: number) => x >= 0 && x < w && y >= 0 && y < h && isInk(y * w + x) && ruleAt(y * w + x, x) === kind;
+          let beside = false;
+          if (vertical) {
+            for (let y = by0; y <= by1 && !beside; y++) for (const x of [bx0 - 2, bx0 - 1, bx1 + 1, bx1 + 2]) if (ruleIs(x, y, 2)) { beside = true; break; }
+          } else if (horizontal) {
+            for (let x = bx0; x <= bx1 && !beside; x++) for (const y of [by0 - 2, by0 - 1, by1 + 1, by1 + 2]) if (ruleIs(x, y, 1)) { beside = true; break; }
+          }
+          const joins = (sign: number) => {
+            let inked = 0;
+            for (let d = 1; d <= reach; d++) {
+              let ink = false, rule = false;
+              if (vertical) {
+                const y = sign < 0 ? by0 - d : by1 + d;
+                if (y < 0 || y >= h) return false;
+                for (let x = bx0; x <= bx1; x++) if (isInk(y * w + x)) { ink = true; if (ruleAt(y * w + x, x)) rule = true; }
+              } else {
+                const x = sign < 0 ? bx0 - d : bx1 + d;
+                if (x < 0 || x >= w) return false;
+                for (let y = by0; y <= by1; y++) if (isInk(y * w + x)) { ink = true; if (ruleAt(y * w + x, x)) rule = true; }
+              }
+              if (rule) return d <= 2 || inked >= 0.5 * (d - 1);
+              if (ink) inked++;
+            }
+            return false;
+          };
+          if ((vertical || horizontal) && !beside && joins(-1) && joins(1)) continue;
+        }
         // 挨着线条：连通块是按约 2 像素的格子连的，隔着一两个像素的字母和线条已连成一块；在这个距离内找线条像素
         for (let y = Math.max(0, by0 - f - 1); y <= Math.min(h - 1, by1 + f + 1) && !touches; y++)
           for (let x = Math.max(0, bx0 - f - 1); x <= Math.min(w - 1, bx1 + f + 1) && !touches; x++)

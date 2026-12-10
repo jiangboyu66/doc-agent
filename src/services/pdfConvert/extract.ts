@@ -1193,15 +1193,19 @@ async function extractPage(page: any, index: number, OPS: any, Util: any, opts: 
   // “〔手写签名：无法辨认〕”“〔印章：…〕”，看不出签了没有。要求分块、没有文字层也没有叠层蒙版时，按印刷墨迹的灰度（printInk：
   // 红色不算墨迹）拆块，底图用彩色原图抹掉分了块的字形，签名、印章照原样留在底图上
   let colorScan: { data: Uint8Array | Uint8ClampedArray; ch: 1 | 3 | 4 } | undefined;
+  // 加深了浅笔画的页（见 faintInk）：拆块时块图也画上比墨迹浅、比纸色深的笔画（1.4.22，见 scanTextBlocks 的 faintOf）
+  let faintScan: { otsu: number; cut: number } | undefined;
   if (!scanned && opts.scanBlocks && colorPage && !colorPage.swapped && !model.masks.length && !model.spans.some((sp) => sp.text.trim())) {
     // 歪着扫的（手放的签署页常歪一两度）先转正：歪得多了，一行字的两半连不成一行，一句话拆成两块分开翻译
     let pixels = colorPage.pixels;
     let ink = printInk(pixels);
-    // 拍照的页上笔画浅的字先加深（1.4.19，见 faintInk）：只改拆块看的墨迹灰度，彩色底图、块里的原图照旧
+    // 拍照的页上笔画浅的字先加深（1.4.19，见 faintInk）：只改拆块看的墨迹灰度，彩色底图照旧。块图是按这份灰度重画的：
+    // 1.4.22 起比墨迹浅的笔画也画进块图（faintScan）
     const faint = faintInk(ink);
     if (faint) {
       darkenFaint(ink.data, faint);
       model.faintInk = faint.cut;
+      faintScan = faint;
     }
     const skew = skewOf(ink);
     if (skew) {
@@ -1232,7 +1236,7 @@ async function extractPage(page: any, index: number, OPS: any, Util: any, opts: 
     }
   }
   if (scanned) {
-    const split = splitScan(scanned.gray, scanned.box, model.spans.map((sp) => ({ x0: sp.x0, y0: sp.top, x1: sp.x1, y1: sp.bottom, text: sp.text, baseline: sp.baseline, size: sp.size })), { blocks: opts.scanBlocks, color: colorScan });
+    const split = splitScan(scanned.gray, scanned.box, model.spans.map((sp) => ({ x0: sp.x0, y0: sp.top, x1: sp.x1, y1: sp.bottom, text: sp.text, baseline: sp.baseline, size: sp.size })), { blocks: opts.scanBlocks, color: colorScan, faint: faintScan });
     if (split) {
       // 文字层两段数字之间、只在图里的小数点（"12 5" → "12.5"）：写回文字层（点已从格线图上抹掉）。同一段里的从后往前改
       for (const pt of [...(split.formPoints ?? [])].sort((a, b) => b.text - a.text || b.at - a.at)) {

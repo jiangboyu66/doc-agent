@@ -4015,6 +4015,45 @@ await test("填好的表格、两端对齐的填写项与双栏正文（filled-f
   assert(at(/^we hereby instruct you to cancel the standing orders for making deposits to the deposit accounts and also not to renew the deposits for an additional period, and to withdraw the balances standing to our credit in the deposit accounts and to credit our current account held with you therewith\.$/) >= 0, `右栏正文一段：${show}`);
 });
 
+await test("拍照页上浅的标点与竖列上方的短行（scan-photo-points.pdf，2026-12-11 会话 6efe8934 ABB 登记摘录）：小数点、千分位逗号、斜杠、冒号比墨迹浅，块图上都画着；“Ref”一栏编号排成的一长条不把上方隔得很远的“to:”一起去掉，“to:”在块里、底图上没有它", async () => {
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
+  const pdf = await fixture("scan-photo-points.pdf");
+  const truth = JSON.parse(String(await fixture("scan-photo-points.truth.json"))) as { to: [number, number]; points: Array<{ char: string; box: [number, number, number, number] }> };
+  const [page] = await extractPdf(pdf, { scanBlocks: true });
+  assert((page.faintInk ?? 0) >= 150, `浅笔画加深：${page.faintInk}`);
+  const { data } = await pdfToDocx(pdf, { mode: "flow", scanBlocks: true });
+  const zip = new ZipPackage(data);
+  const xml = docXml(data);
+  // 块图在框里的位置与大小：表格的格里的块，框比块图宽（frame），块图仍在块的原位置、原大小
+  const blocks = boxesOf(xml, "pdf2word-block 1.").map((b) => {
+    const a = xml.slice(xml.lastIndexOf("<wp:anchor", xml.indexOf(`name="${b.name}"`)), xml.indexOf("</wp:anchor>", xml.indexOf(`name="${b.name}"`)));
+    const inner = /<wp:inline\b[^>]*><wp:extent cx="(\d+)" cy="(\d+)"/.exec(a)!;
+    return { ...b, pw: Number(inner[1]) / 12700, ph: Number(inner[2]) / 12700, img: decodeGrayPng(pictureOf(zip, b.name.replace("block", "text"))) };
+  });
+  const [tx, ty] = truth.to;
+  const to = blocks.find((b) => b.x <= tx + 1 && b.x + b.pw >= tx + 5 && b.y <= ty + 3 && b.y + b.ph >= ty + 6);
+  assert(to, `"to:" 在块里：${JSON.stringify(blocks.map((b) => [b.name, Math.round(b.x), Math.round(b.y)]))}`);
+  const base = zip.read(`word/${new RegExp(`Id="${/r:embed="([^"]+)"/.exec(xml.slice(xml.indexOf('name="pdf2word-scan 1"')))![1]}"[^>]*Target="([^"]+)"`).exec(zip.readText("word/_rels/document.xml.rels"))![1]}`);
+  const bg = base[25] === 0 ? decodeGrayPng(base) : (() => { const c = decodeRgbPng(base); const one = new Uint8Array(c.w * c.h); for (let i = 0; i < one.length; i++) one[i] = c.data[3 * i + 1]; return { w: c.w, h: c.h, data: one }; })();
+  const s = bg.w / page.width;
+  let darkest = 255;
+  for (let y = Math.floor(ty * s); y < Math.ceil((ty + 7) * s); y++) for (let x = Math.floor(tx * s); x < Math.ceil((tx + 6) * s); x++) darkest = Math.min(darkest, bg.data[y * bg.w + x]);
+  assert(darkest >= 200, `底图上没有 "to:"：最深 ${darkest}`);
+  const missing: string[] = [];
+  for (const p of truth.points) {
+    const cx = (p.box[0] + p.box[2]) / 2, cy = (p.box[1] + p.box[3]) / 2;
+    const b = blocks.find((q) => cx >= q.x && cx <= q.x + q.pw && cy >= q.y && cy <= q.y + q.ph);
+    if (!b) { missing.push(`${p.char}@${cx.toFixed(1)},${cy.toFixed(1)} 不在块里`); continue; }
+    const sx = b.img.w / b.pw, sy = b.img.h / b.ph;
+    let v = 255;
+    for (let y = Math.max(0, Math.floor((p.box[1] - b.y) * sy)); y < Math.min(b.img.h, Math.ceil((p.box[3] - b.y) * sy) + 1); y++)
+      for (let x = Math.max(0, Math.floor((p.box[0] - b.x) * sx)); x < Math.min(b.img.w, Math.ceil((p.box[2] - b.x) * sx) + 1); x++) v = Math.min(v, b.img.data[y * b.img.w + x]);
+    if (v >= 235) missing.push(`${p.char}@${cx.toFixed(1)},${cy.toFixed(1)}（${b.name}）`);
+  }
+  eq(missing.length, 0, `浅标点都画进块图：缺 ${missing.join("、")}`);
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);
 if (failed.length) {
