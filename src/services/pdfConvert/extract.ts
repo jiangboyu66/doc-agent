@@ -51,6 +51,8 @@ export interface Span {
   bg?: string;
   /** 画出来的填写线改写成的一串下划线（layout.ts inlineFillLines，流式模式） */
   fill?: boolean;
+  /** 叠印在一串下划线上的填写值，已写进下划线串中间（layout.ts spliceFilledValues，流式模式）：原文里这一串下划线是一个词 */
+  overlay?: boolean;
 }
 
 /**

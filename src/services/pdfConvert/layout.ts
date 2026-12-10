@@ -1148,7 +1148,13 @@ function detectDefinitionList(page: PageModel, taken: Set<Span>, docGutterX?: nu
       // （2026-12-02）。右栏九成以上是出处（Section / Paragraph … / Preamble、条款号）时也按索引认
       const shortRefs = right.every((q) => text(q).length <= 40 && left.some((p) => Math.abs(p.top - q.top) <= 1.5));
       const refLike = right.filter((q) => REFERENCE.test(text(q))).length >= 0.9 * right.length;
-      const isIndex = shortRefs && (index || refLike);
+      // 正文的双栏：两栏共用一套基线、右栏窄（每行不过 40 个字），右栏的每一行都有左栏的一行与它同高，看上去和"术语 … 出处"
+      // 的索引一样。可两栏都是接着上一行写的正文，有三成以上的行以小写字母开头；索引的术语、出处一条一行，以大写字母、
+      // 引号、数字或 § 开头。原来当成索引写成两列表格，一行左栏配一行右栏，两栏的句子一行一行交错（2026-12-10 会话
+      // 8949e9fb，Bank Leumi 销户指令：第 2–7 页六处，翻译时一句话被拆进十几格；右栏是填写项"Type of Deposit Account: /
+      // ____ Model"的那一处，右栏多是大写开头，左栏是正文）。右栏九成是出处的照旧算索引（小写的书后索引词条）
+      const runOn = (ps: Piece[]) => ps.filter((q) => /^[a-z]/.test(text(q))).length >= 0.3 * ps.length;
+      const isIndex = shortRefs && (index || refLike) && (refLike || !(runOn(right) || runOn(left)));
       if (index && !isIndex) continue;
       // （索引的表头 “Location” 不是出处，七条的索引里它就占了一成以上）
       if (needRefs && right.filter((q) => REFERENCE.test(text(q))).length < Math.max(4, 0.9 * (right.length - 1))) continue;
@@ -1351,6 +1357,24 @@ function hasBigGap(l: Line, skipLabel = false): boolean {
 /** 行首第一个"词"的宽度（中文按单字） */
 function firstWordWidth(l: Line): number {
   const s = l.spans[0];
+  // 行首是一串填写线、上面写着填好的值（spliceFilledValues 把值写进了下划线串中间）：原文里折行时放不下的是整串下划线，
+  // 值是事后叠印的。按值算第一个词（"BANK"、"012-875-2-103333-3"），"Bank:" 后面的一串线看起来放得进上一行，
+  // 标签与它的线分成两段
+  if (s.overlay || s.text.startsWith("_")) {
+    let end = s.x0;
+    for (let k = 0; k < l.spans.length; k++) {
+      const p = l.spans[k];
+      if (k && p.x0 - l.spans[k - 1].x1 > 0.5) break;
+      if (p.overlay) { end = p.x1; continue; }
+      if (k && /^\s/.test(p.text)) break;
+      // 连着下划线的字（"____Ltd"）与它们是一个词，到空白为止
+      const n = /^\S*/.exec(p.text)![0].length;
+      if (!n) break;
+      end = p.x0 + ((p.x1 - p.x0) * n) / Math.max(1, p.text.length);
+      if (n < p.text.length) break;
+    }
+    if (end > s.x0) return end - s.x0;
+  }
   const t = s.text.trimStart();
   const m = CJK.test(t[0] ?? "") ? t[0] : (/^\S+/.exec(t)?.[0] ?? t);
   return ((s.x1 - s.x0) * m.length) / Math.max(1, s.text.length);
@@ -1365,6 +1389,22 @@ function firstWordWidth(l: Line): number {
  * 才能和它下面从正文左边界起排的续行比较
  */
 const textStart = (l: Line) => (labelLead(l) ? Math.min(l.spans[1].x0, l.x0 + 0.5 * (l.x1 - l.x0)) : l.x0);
+/**
+ * 条款号与正文只隔一个普通空格、在同一个文字片段里（"2.1 We hereby request you to close our"、"14.6 Credit/Delayed"）：
+ * 编号后正文的起点。续行从这里起排（悬挂缩进），按片段的起点比，续行看起来缩进了一个编号宽，被当成另一段
+ * （2026-12-10 Bank Leumi 销户指令：每一款的首行都单独成段，"2.2.1 清偿就" / "客户账户内已发行借记卡项下的全部债务"分开翻译）
+ */
+/** 编号后正文起点的容差（字宽）：按目标字体的字宽估算编号的宽度，与 PDF 原字体（数字窄、字母宽）差出半个字左右 */
+const HANG_TOL = 0.8;
+function hangStart(l: Line): number | null {
+  const s = l.spans[0];
+  const m = /^(\S+)\s+(?=\S)/.exec(s.text);
+  if (!m || !(CLAUSE_LABEL.test(m[1]) || BULLET.test(m[1]))) return null;
+  const all = measureWord(s.text, s.font, s.bold, s.italic, s.size), head = measureWord(m[0], s.font, s.bold, s.italic, s.size);
+  const f = all && head ? head / all : m[0].length / s.text.length;
+  // 两端对齐拉开的片段（"14.1.2 Whereas we are transferring the" 撑满一行）按自然宽度算：续行对齐的是没拉开时编号后的位置
+  return s.x0 + f * Math.min(s.x1 - s.x0, s.natural ?? Infinity);
+}
 
 function localEdges(lines: Line[], r: Region): number[] {
   return lines.map((l, i) => {
@@ -1407,6 +1447,12 @@ function openEnded(a: Line, edge: number): boolean {
 function continuesSentence(a: Line, b: Line, edge: number): boolean {
   const tb = lineString(b);
   if (!tb || CJK.test(tb[0]) || !/^[A-Za-z0-9("'\u2018\u201c]/.test(tb) || !openEnded(a, edge)) return false;
+  // 带下划线的标题（"5. Credit Balances in Shekel Current Accounts"、"12. Direct Debit Authorizations"）下面接着不带下划线的
+  // 正文：不是同一句话。原来标题与正文第一行连成一段，正文的第一句断在两段里（2026-12-10 Bank Leumi 销户指令）。
+  // 一串下划线、写在线上的填写值不算
+  const word = (s: Span) => !s.overlay && !/^[_\s]*$/.test(s.text);
+  const ea = [...a.spans].reverse().find(word), sb = b.spans.find(word);
+  if (ea && sb && !!ea.underline !== !!sb.underline) return false;
   return a.spans[a.spans.length - 1].bold === b.spans[0].bold;
 }
 
@@ -1474,7 +1520,71 @@ function markProseLines(lines: Line[], r: Region, edges: number[], ctx?: Ctx): v
     Math.abs(lineEm(n) - lineEm(l)) <= 0.15 * lineEm(l) && n.baseline > l.baseline && n.baseline - l.baseline <= 1.75 * lineEm(l) &&
     (Math.abs(n.x0 - l.x0) <= 3 || Math.abs(n.x0 - textStart(l)) <= 3);
   const body = lines.map((l, i) => l.x1 >= Math.min(edges[i], r.x1) - Math.max(2 * lineEm(l), 0.04 * (edges[i] - textStart(l))) && continues(l, lines[i + 1]));
+  // 两端对齐的一行被撑开：一行只剩两三个词，词距被平均拉到二三十甚至五六十 pt，远超 3.5 个字宽，原来按制表间距处理——
+  // 这一行单独成段、每个词前一个制表符，几行的 "No." 恰好都在行尾、又被当成对齐的制表栏；译文"分行⇥之⇥名称："按制表位
+  // 散开，标签与它的填写线分在两段翻译（2026-12-10 会话 8949e9fb，Bank Leumi 销户指令）。撑开的原因有两种：
+  //   - 下一行行首的长串放不进这一行（填写线的一串下划线："Name of Branch:" / "______ No. of Branch: ____"，
+  //     "Type of Deposit Account:" / "______ Model"）；
+  //   - 行尾是手动换行（Word 两端对齐的段落里，Shift+Enter 之前的一行也被拉满："transferee account:" / "If by the date …"，
+  //     段末的 "be returned."）。
+  // 判据：行尾到本栏右边界，各处词距相同（两端对齐平均分配；连打两个空格的地方正好是两倍）；并且下一行的第一个词按自然
+  // 宽度放不进本行，或者这一行接着上一行写完一句话（上一行是排满的正文、停在句子中间，这一行与它同起点、隔一行距）。
+  // 制表栏、并排的标签不满足：下一行的第一个词放得进去，上一行也不是停在句子中间的正文（价目表、签署栏的上一行同样隔着
+  // 宽空隙）
+  const leadW = (n: Line): number => {
+    const s0 = n.spans[0];
+    if (s0.overlay || s0.text.startsWith("_")) return firstWordWidth(n);
+    // 下一行的第一个词：连着的几个片段算一个词（左引号单独成片的 "“termination"）；按字宽在片段里的占比算
+    let w = 0;
+    for (let k = 0; k < n.spans.length; k++) {
+      const s = n.spans[k], p = n.spans[k - 1];
+      if (p && (s.x0 - p.x1 > 0.3 || /\s$/.test(p.text) || /^\s/.test(s.text))) break;
+      const tok = /^\S*/.exec(s.text)![0];
+      if (!tok) break;
+      if (tok.length === s.text.length) { w += s.x1 - s.x0; continue; }
+      const all = measureWord(s.text, s.font, s.bold, s.italic, s.size), part = measureWord(tok, s.font, s.bold, s.italic, s.size);
+      w += (s.x1 - s.x0) * (all && part ? part / all : tok.length / s.text.length);
+      break;
+    }
+    return w || firstWordWidth(n);
+  };
+  const atEdge = (k: number) => Math.abs(lines[k].x1 - Math.min(edges[k], r.x1)) <= Math.max(1.5, 0.2 * lineEm(lines[k]));
+  const sameLeft = (l: Line, p: Line) => {
+    const h = hangStart(p);
+    return Math.abs(l.x0 - p.x0) <= 3 || Math.abs(l.x0 - textStart(p)) <= 3 || (h !== null && Math.abs(l.x0 - h) <= Math.max(3, HANG_TOL * lineEm(l)));
+  };
+  const midSentence = (l: Line) => {
+    const t = lineString(l);
+    return !/[.;:!?。；：！？]["”’)]?$/.test(t) || /\b(?:No|no|NO|Nos|nos|e\.g|i\.e|etc|cf|vs|Art|art|Sec|sec|para|Para|Inc|Ltd|Co)\.$/.test(t);
+  };
+  const stretchedWrap = (i: number): boolean => {
+    const l = lines[i], n = lines[i + 1], p = lines[i - 1];
+    const em = lineEm(l);
+    const edge = Math.min(edges[i], r.x1);
+    if (!atEdge(i)) return false;
+    // 行首的编号（"(d)⇥(i)⇥The Purchase Price …" 的两个编号）后面是制表间距，不算词距
+    const words = l.spans.slice(leadLabels(l)).filter((s) => !s.img && s.text.trim());
+    if (words.length < 2) return false;
+    const gs = words.slice(1).map((s, k) => s.x0 - words[k].x1);
+    const lo = Math.min(...gs);
+    if (lo <= 0) return false;
+    // 各处词距是同一个值的一倍或两三倍（连打两个空格）
+    const mult = gs.map((g) => Math.round(g / lo));
+    if (gs.some((g, k) => mult[k] > 3 || Math.abs(g - mult[k] * lo) > Math.max(1, 0.08 * g))) return false;
+    // 下一行的第一个词放不进来
+    const hang = hangStart(l);
+    if (n && !labelHead(n) && Math.abs(lineEm(n) - em) <= 0.15 * em && n.baseline > l.baseline && n.baseline - l.baseline <= 1.75 * em &&
+      (n.x0 <= textStart(l) + 3 || (hang !== null && Math.abs(n.x0 - hang) <= Math.max(3, HANG_TOL * em)))) {
+      const space = Math.min(...words.map((s) => s.spaceW ?? 0.25 * s.size));
+      const natural = words.reduce((w, s) => w + (s.natural ?? s.x1 - s.x0), 0) + mult.reduce((a, b) => a + b, 0) * space;
+      if (words[0].x0 + natural + space + leadW(n) > edge - 0.5) return true;
+    }
+    // 接着上一行写：上一行是排满的正文（没有宽空隙，或者自己也是撑开的正文）、至少三个词、停在句子中间
+    return !!p && i > 0 && (!wide[i - 1].length || proseLines.has(p)) && atEdge(i - 1) && lineString(p).split(" ").length >= 3 && midSentence(p) &&
+      Math.abs(lineEm(p) - em) <= 0.15 * em && l.baseline > p.baseline && l.baseline - p.baseline <= 1.75 * em && sameLeft(l, p);
+  };
   lines.forEach((l, i) => {
+    if (wide[i].length && stretchedWrap(i)) { proseLines.add(l); return; }
     if (!wide[i].length || aligned(i)) return;
     const gaps = gapsOf(l).map((g) => g.x1 - g.x0);
     const max = Math.max(...gaps), em = lineEm(l);
@@ -1541,7 +1651,11 @@ function groupParagraphs(lines: Line[], r: Region, ctx?: Ctx): Array<{ lines: Li
       const ocrWrap = nearEdge && !/[。．.！!？?：:]$/.test(ta);
       // 行尾是画出来的填写线、一直画到右边的（"Name: ______"）：是一栏，不是折行，下一栏另起一段（填写线原来是段落边框，
       // 这样的几行本来就各是一段）
-      const endsFill = !!a.spans[a.spans.length - 1].fill && a.x1 >= edge - lineEm(a);
+      const endsFill = (!!a.spans[a.spans.length - 1].fill && a.x1 >= edge - lineEm(a)) ||
+        // 行尾是一串下划线（可能写着填好的值），下一行是另一个填写项的标签（"Foreign Currency Account No."、"Amount:"、
+        // "Serial No.: ____"）：两项按两段排。两端对齐时标签行被撑满一行，原来按制表间距单独成段，现在按正文接排，
+        // "Shekel Account No. ____" 与下一项 "Foreign Currency Account No." 连成一段、下一项的线又落到另一段（2026-12-10）
+        (/_{3,}$/.test(ta) && /^[A-Z]/.test(tl) && (/(?::|\bNo\.?)$/.test(tl) || /(?::|\bNo\.?:?)\s*_{3,}/.test(tl)));
       const wrapped = (a.x1 + firstWordWidth(l) + 0.25 * a.size > edge - 0.5 || ocrWrap) && !endsFill;
       // 左边界的容差：识别框的左端也参差（续行从 113.8–117.6 起排，"N-D Image" 从 120 起排），以左括号开头的行，括号的
       // 笔画落在字框右半边，识别框还要再靠右半个字宽；上一行排到右界、句子没写完时，下一行只可能是续行，
@@ -1560,6 +1674,9 @@ function groupParagraphs(lines: Line[], r: Region, ctx?: Ctx): Array<{ lines: Li
           // 编号伸在左边距里、首行正文空一两个字起排（日文专利"[0006]本技術…"，2026-11-26 WO2017038541A1）：续行从正文
           // 左边界起排，落在编号和首行正文之间。原来每段的首行单独成段，余下的行另成一段
           (aIsBullet && l.x0 > P[0].spans[0].x1 + 3 && l.x0 < P[0].spans[1].x0 - 3 && P[0].spans[1].x0 - l.x0 <= 2.2 * P[0].size);
+      // 条款号与首行正文只隔一个空格、在同一个片段里：续行与编号后的正文对齐（hangStart）。只认排满折行的首行——
+      // 没排满的是标题（"8.2 Foreign Currency Deposit Accounts" 下面从同一处起排的正文另起一段）
+      const hangOk = P.length === 1 && wrapped && (() => { const h = hangStart(P[0]); return h !== null && Math.abs(l.x0 - h) <= Math.max(leftTol, HANG_TOL * lineEm(l)); })();
       const centered = isCentered(a, r) && isCentered(l, r) && !hasBigGap(a) && !hasBigGap(l) && a.x1 + firstWordWidth(l) + 0.25 * a.size > r.x1 - (a.x0 - r.x0);
       // 折行后恰好以"[30]""(b)"开头的续行（高亮的占位符、行文中的列举自成一个文字片段）：后面只隔一个普通空格、
       // 行首与段落正文对齐，是上一行的延续，不是新的列表项（列表项的编号后是制表间距，或者编号伸出正文左边界）
@@ -1602,23 +1719,37 @@ function groupParagraphs(lines: Line[], r: Region, ctx?: Ctx): Array<{ lines: Li
       // （"…順次取得される。" / "他のカメラ装置20についても同様"）
       const sentenceWrap = nearEdge && /[。．]$/.test(ta) && /[\u3041-\u30ff]/.test(ta) && !startsBullet && bodyLeft !== null &&
         Math.abs(l.x0 - bodyLeft) <= Math.max(3, 0.7 * lineEm(l));
+      // 整行带下划线的标题（"5. Credit Balances in Current Accounts"，编号除外）下面接着不带下划线的正文：标题排得够长时，
+      // 正文的第一个词放不进标题那一行，看起来像折行，标题与正文连成一段（2026-12-10 Bank Leumi 销户指令）
+      const words = (x: Line) => x.spans.slice(leadLabels(x)).filter((sp) => !sp.overlay && !/^[_\s]*$/.test(sp.text) && !sp.img);
+      const aw = words(a), lw = words(l);
+      const underTitle = aw.length > 0 && aw.every((sp) => sp.underline) && lw.length > 0 && !lw[0].underline;
       // 加大行距的一段（流式模式）：协议开头带填写线的一段按两倍行距排（基线相距 27.5 pt，字号 10.5），每一行都超过行距上限，
       // 一句话断成五段，各自翻译（"本协议（"本协议"）于" / "____日，____，____（"生效日期"）由" / …，2026-12-07 保密协议）。
       // 行距不过三个字号、与本段已有的行距相同，上一行排满了没写完一句话、下一行接着写（也可以以填写线起头），是同一段
       // 本段只有一行时，它比下一行靠右的只能是首行缩进（不过栏宽的 15%）：缩进一栏里释义的末行（"…; and any entity"）下面
       // 空一行接着的正文不是它的续行
-      const spaced = ctx?.mode === "flow" && !gapOk && sizeOk && wrapped && leftOk && !startsBullet && !hasBigGap(a, true) && !hasBigGap(l) &&
+      const spaced = ctx?.mode === "flow" && !gapOk && sizeOk && wrapped && leftOk && !startsBullet && !hasBigGap(a, true) && !hasBigGap(l) && !underTitle &&
         gap > 0.5 * a.size && gap <= 3 * Math.max(a.size, l.size) && (!pitch || Math.abs(gap - pitch) <= 0.2 * pitch + 0.6) &&
         (P.length >= 2 || a.x0 - l.x0 <= 0.15 * (r.x1 - r.x0)) &&
         (continuesSentence(a, l, edge) || (/^_/.test(tl) && openEnded(a, edge) && a.spans[a.spans.length - 1].bold === l.spans[0].bold));
+      // 填写项的标签单独占一行、下一行起头就是它的填写线（"Bank:" / "____ BANK OF CHINA …"，"Shekel Account No." /
+      // "012-875-2-103333-3 ____"）：标签与线各成一段，照原样排两行。连成一段时，写在线上的值（账号、名称）里有空格和
+      // 连字符，Word 在值中间折行，标签所在的第一行被两端对齐拉开（译文"谢 克 尔 账 户 编 号 ："排满一栏，2026-12-10）。
+      // 只认段落的第一行、不长于 40 个字、以冒号或 "No." 结束、本身不带填写线的标签，下一行的线上写着值（没填的线是一串
+      // 下划线，Word 不在中间折行，连成一段照原样排）
+      const s0 = l.spans[0];
+      const fieldLabel = P.length === 1 && ta.length <= 40 && !ta.includes("__") && /(?::|\bNo\.?:?)$/.test(ta) &&
+        (!!s0.overlay || (/^_+$/.test(s0.text) && !!l.spans[1]?.overlay));
+      if (fieldLabel) { paras.push([l]); paraEdge.push(edges[idx]); contLeft.push(null); return; }
       if (spaced) {
         if (contLeft[paras.length - 1] === null) contLeft[paras.length - 1] = l.x0;
         P.push(l);
         paraEdge[paraEdge.length - 1] = Math.max(paraEdge[paraEdge.length - 1], edges[idx]);
         return;
       }
-      if (sizeOk && gapOk && (!startsBullet || inlineToken || element) && !hasBigGap(l) &&
-        (((wrapped || runOn || quoteOpen || sentenceWrap) && leftOk && !hasBigGap(a, true)) || centered || element)) {
+      if (sizeOk && gapOk && (!startsBullet || inlineToken || element) && !hasBigGap(l) && !underTitle &&
+        (((wrapped || runOn || quoteOpen || sentenceWrap) && leftOk && !hasBigGap(a, true)) || centered || element || (hangOk && !hasBigGap(a, true)))) {
         if (contLeft[paras.length - 1] === null && !(element && !((wrapped || runOn || quoteOpen) && leftOk) && !centered)) contLeft[paras.length - 1] = l.x0;
         P.push(l);
         paraEdge[paraEdge.length - 1] = Math.max(paraEdge[paraEdge.length - 1], edges[idx]);
@@ -1969,7 +2100,8 @@ function buildPara(lines: Line[], r: Region, blockEdge: number, ctx: Ctx): Para 
           text = text.replace(/^\s+/, "");
         } else if (gap > 0.18 * l.size && !/\s$/.test(runs[runs.length - 1]?.text ?? "") && !/^\s/.test(text)) {
           const pc = p.text.slice(-1), nc = text[0] ?? "";
-          if (!(CJK.test(pc) && CJK.test(nc)) || gap > 0.6 * l.size) {
+          // 两端对齐撑开的中日文行（markProseLines 认作正文的）：字与字之间的空白是对齐摊上的，不加空格（"转入 账户："）
+          if (!(CJK.test(pc) && CJK.test(nc)) || (gap > 0.6 * l.size && !proseLines.has(l))) {
             const prevRun = runs[runs.length - 1];
             if (prevRun && !prevRun.tab && !prevRun.br && !prevRun.img && (prevRun.shade ?? "") !== (fmt.shade ?? "") && fmt.shade) prevRun.text += " ";
             else text = " " + text;
@@ -2720,6 +2852,119 @@ function inlineFillLines(rules: HSeg[], free: Span[]): Span[] {
   return made;
 }
 
+/**
+ * 填好的表单（流式模式）：空位是文字层里的一串下划线（"Bank: ____"、"Date: ____"），填进去的值（"BANK OF CHINA (HONG KONG)
+ * LIMITED"、"October 29, 2026"、账号）是事后叠印在下划线上的另一段文字，字体、字号往往不同（Arial 7–10 pt 压在 10–12 pt
+ * 的正文下划线上），基线比下划线所在行高 1.5–4 pt。成行时两者横向重叠、基线又差得比同行容差大，被拆成两行：值单独成段，
+ * 排在下划线那一行的上面或下面（"864" / "____ Branch"），或接在整串下划线后面（"____BANK OF CHINA …"）；翻译时值与它的
+ * 标签分在两段，版面上值离开了线（2026-12-10 会话 8949e9fb，Bank Leumi 销户指令）。
+ * 值改为写在线上：在值的左右端（按字宽找最近的字符边界）把下划线切开，中间那一截换成值的文字、带下划线，基线取下划线这一行；
+ * 值前后剩下的下划线照旧，线的总长基本不变。
+ * 只认这样的值：没有下划线、字号不超过线所在行的 1.3 倍、基线在线所在行基线以上 0.6 个字号到以下 0.15 个字号之间、
+ * 六成以上的宽度压在同一串下划线上、几乎不压线外的字。压在别的字上的叠印（重复绘制的文字层）不在此列
+ */
+function spliceFilledValues(spans: Span[]): Span[] {
+  const carriers = spans.filter((s) => !s.img && /_{3,}/.test(s.text) && s.x1 > s.x0);
+  if (!carriers.length) return spans;
+  const values = spans.filter((v) => !v.img && v.text.trim() && !v.text.includes("__") && v.x1 > v.x0 && !carriers.includes(v));
+  if (!values.length) return spans;
+  // 下划线串里各字符的横坐标（按目标字体的字宽分配实际宽度，同 splitUnderlinedParts）
+  const geometry = new Map<Span, { chars: string[]; xs: number[]; runs: Array<[number, number]> }>();
+  const geom = (c: Span) => {
+    let g = geometry.get(c);
+    if (g) return g;
+    const chars = [...c.text];
+    const ws = chars.map((ch) => measureWord(ch, c.font, c.bold, c.italic, c.size));
+    const unit = ws.every((x) => x !== null && x > 0) ? (ws as number[]) : chars.map(() => 1);
+    const total = unit.reduce((x, y) => x + y, 0);
+    const xs = [c.x0];
+    for (const u of unit) xs.push(xs[xs.length - 1] + (u / total) * (c.x1 - c.x0));
+    const runs: Array<[number, number]> = [];
+    for (let k = 0; k < chars.length; ) {
+      if (chars[k] !== "_") { k++; continue; }
+      let e = k;
+      while (e < chars.length && chars[e] === "_") e++;
+      if (e - k >= 3) runs.push([k, e]);
+      k = e;
+    }
+    g = { chars, xs, runs };
+    geometry.set(c, g);
+    return g;
+  };
+  const ov = (a0: number, a1: number, b0: number, b1: number) => Math.max(0, Math.min(a1, b1) - Math.max(a0, b0));
+  const placed = new Map<Span, Array<{ v: Span; run: [number, number] }>>();
+  for (const v of values) {
+    const w = v.x1 - v.x0;
+    let best: { c: Span; run: [number, number]; d: number } | null = null;
+    for (const c of carriers) {
+      const lift = c.baseline - v.baseline;
+      if (lift < -0.15 * c.size || lift > 0.6 * c.size || v.size > 1.3 * c.size) continue;
+      if (ov(v.x0, v.x1, c.x0, c.x1) < 0.6 * w) continue;
+      const { chars, xs, runs } = geom(c);
+      for (const run of runs) {
+        const on = ov(v.x0, v.x1, xs[run[0]], xs[run[1]]);
+        if (on < 0.6 * w) continue;
+        // 线外的字（"Branch"、"No."）几乎不能被压住
+        let off = 0;
+        for (let k = 0; k < chars.length; k++) if (chars[k] !== "_" && chars[k].trim()) off += ov(v.x0, v.x1, xs[k], xs[k + 1]);
+        if (off > 0.15 * w) continue;
+        if (!best || Math.abs(lift) < best.d) best = { c, run, d: Math.abs(lift) };
+      }
+    }
+    if (!best) continue;
+    const list = placed.get(best.c) ?? [];
+    // 同一串线上的几个值彼此不重叠（日期的年、月、日各占一截）
+    if (list.some((o) => ov(o.v.x0, o.v.x1, v.x0, v.x1) > 0.3 * Math.min(w, o.v.x1 - o.v.x0))) continue;
+    list.push({ v, run: best.run });
+    placed.set(best.c, list);
+  }
+  if (!placed.size) return spans;
+  const replaced = new Map<Span, Span[]>();
+  const used = new Set<Span>();
+  for (const [c, list] of placed) {
+    const { chars, xs } = geom(c);
+    const width = c.x1 - c.x0;
+    const nearest = (x: number, lo: number, hi: number) => {
+      let k = lo;
+      for (let i = lo; i <= hi; i++) if (Math.abs(xs[i] - x) < Math.abs(xs[k] - x)) k = i;
+      return k;
+    };
+    const piece = (a: number, b: number): Span | null => {
+      if (b <= a) return null;
+      const text = chars.slice(a, b).join("");
+      const f = (xs[b] - xs[a]) / width;
+      return {
+        ...c, text, x0: xs[a], x1: xs[b],
+        natural: c.natural !== undefined ? c.natural * f : undefined,
+        wordW: measureWord(text, c.font, c.bold, c.italic, c.size) ?? (c.wordW !== undefined ? c.wordW * f : undefined),
+      };
+    };
+    const made: Span[] = [];
+    let at = 0;
+    for (const { v, run } of list.sort((p, q) => p.v.x0 - q.v.x0)) {
+      const lo = Math.max(at, run[0]);
+      let a = nearest(v.x0, lo, run[1]), b = nearest(v.x1, a, run[1]);
+      // 值的前后只剩一个下划线的，并进值里（"_SWIFT: …" 看起来像打错的字）
+      if (a - lo === 1) a = lo;
+      if (run[1] - b === 1) b = run[1];
+      if (b <= a) b = Math.min(run[1], a + 1);
+      if (b <= a) continue;
+      const before = piece(at, a);
+      if (before) made.push(before);
+      const shift = c.baseline - v.baseline;
+      // 值占的是切下来的那一截线（按字符边界取整，比值本身略宽或略窄）：自然宽度按这一截算，不按差额给值加字距
+      made.push({ ...v, x0: xs[a], x1: xs[b], top: v.top + shift, bottom: v.bottom + shift, baseline: c.baseline, underline: true, overlay: true,
+        natural: xs[b] - xs[a], tracking: undefined });
+      used.add(v);
+      at = b;
+    }
+    const rest = piece(at, chars.length);
+    if (rest) made.push(rest);
+    replaced.set(c, made);
+  }
+  return spans.flatMap((s) => (used.has(s) ? [] : replaced.get(s) ?? [s]));
+}
+
 // ---------------------------------------------------------------------------
 // 分栏检测
 // ---------------------------------------------------------------------------
@@ -3131,6 +3376,8 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
         }
       }
     }
+    // 叠印在下划线上的填写值写到线上（流式模式，见 spliceFilledValues）：在认表格、分栏之前做，值不再是一行单独的文字
+    if (flow) pg.spans = spliceFilledValues(pg.spans);
     // 文字底色（高亮的占位符等）先认出来：它们是文字的属性，不能被当成图形截成图片
     textHighlights(pg);
     if (opts.raster) {

@@ -3942,6 +3942,49 @@ await test("拍照的登记摘录（scan-photo-register.pdf，2026-12-09 会话 
   assert(dates.every((b, k) => b.info.lines === 1 && Math.abs(b.y - (152 + 12.5 * k)) <= 2.5), "每块一行，与左边的编号对齐");
 });
 
+await test("填好的表格、两端对齐的填写项与双栏正文（filled-form-columns.pdf，2026-12-10 会话 8949e9fb Bank Leumi 销户指令）：叠印在下划线上的值写到线上（带下划线、在同一段），标签单独一行、线上写着值的，标签与线各成一段；被撑开的标签行、手动换行前拉满的一行不按制表间距拆开；2.1 款首行与续行（编号与首词在同一片段）是一段；带下划线的标题不并进正文；双栏正文不当成术语索引写成表格", async () => {
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const { data, report } = await pdfToDocx(await fixture("filled-form-columns.pdf"), { mode: "flow" });
+  const xml = docXml(data);
+  const paras = [...xml.matchAll(/<w:p[ >][\s\S]*?<\/w:p>/g)].map((m) => m[0]);
+  const text = (p: string) => [...p.matchAll(/<w:t[^>]*>([^<]*)<\/w:t>|<w:tab\/>/g)].map((m) => (m[1] === undefined ? "\t" : m[1])).join("");
+  const texts = paras.map(text).filter((t) => t.trim());
+  const show = JSON.stringify(texts.map((t) => t.slice(0, 70)));
+  const at = (re: RegExp) => texts.findIndex((t) => re.test(t));
+  eq(report.tables, 0, `没有表格：${show}`);
+  assert(!/<w:tbl>/.test(xml), "文档里没有表格");
+  // 值写在线上：与下划线同段，值本身带下划线；没有只有值的段落，也没有值接在整串下划线后面
+  assert(at(/^_+864_+ Branch$/) >= 0, `"864" 在 "____ Branch" 的线上：${show}`);
+  assert(at(/^Date: _*October 29, 2026_*$/) >= 0, `日期在 "Date: ____" 的线上：${show}`);
+  for (const v of ["864", "October 29, 2026", "BANK OF EXAMPLE (HONG KONG) LIMITED", "SWIFT: EXMPHKHHXXX", "012", "012-875-2-103333-3"]) {
+    assert(!texts.some((t) => t.trim() === v), `${v} 不单独成段：${show}`);
+    const run = [...xml.matchAll(/<w:r>(?:(?!<\/w:r>)[\s\S])*<\/w:r>/g)].map((m) => m[0]).find((r) => text(r) === v);
+    assert(run && /<w:u w:val="single"\/>/.test(run), `${v} 带下划线：${run?.slice(0, 300)}`);
+  }
+  assert(!texts.some((t) => /_{5,}(?:BANK|SWIFT|012)/.test(t) && !/_{1,4}012/.test(t)), `值不接在整串下划线后面：${show}`);
+  // 标签单独一行、线上写着值的：标签与线各成一段（标签行没有制表符）
+  const pairs: Array<[string, RegExp]> = [
+    ["Bank:", /^BANK OF EXAMPLE \(HONG KONG\) LIMITED_+$/],
+    ["Name of Branch:", /^SWIFT: EXMPHKHHXXX_+ No\. of Branch: _*012_+$/],
+    ["Shekel Account No.", /^012-875-2-103333-3_+$/],
+    ["Foreign Currency Account No.", /^_*012-875-2-103333-3_+$/],
+  ];
+  for (const [label, line] of pairs) {
+    const k = texts.indexOf(label);
+    assert(k >= 0, `"${label}" 单独一段、没有制表符：${show}`);
+    assert(line.test(texts[k + 1] ?? ""), `"${label}" 下一段是它的线：${texts[k + 1]}`);
+  }
+  assert(!texts.some((t) => /\w\t\w/.test(t.replace(/^\d+\.\t/, ""))), `词与词之间没有制表符：${show}`);
+  // 2.1 款：编号与首词在同一片段，续行从编号后的正文处起排
+  assert(at(/^2\.1 We hereby request you to close our accounts after we shall have fully and accurately carried out all the actions required by you, provided that all acts are done by ____ \/ ____ \/ ____\.$/) >= 0, `2.1 款一段：${show}`);
+  // 带下划线的标题单独一段；正文连同手动换行前拉满的 "transferee account:" 是一段
+  assert(at(/^5\.\tCredit Balances in Current Accounts$/) >= 0, `第 5 条标题单独一段：${show}`);
+  assert(at(/^Whereas it has been proposed to us to receive the balance standing to our credit by a bank transfer to the transferee account: If by the date of expiry of the transition period we shall not have withdrawn all of the balance, we instruct you to transfer the balances to the transferee account\.$/) >= 0, `第 5 条正文一段：${show}`);
+  // 右栏：填写项一段；与左栏共用基线的正文一段（不与左栏一行一行交错）
+  assert(at(/^Type of Deposit Account: _+ Model No\.: _+ Principal Amount: _+$/) >= 0, `右栏的填写项一段：${show}`);
+  assert(at(/^we hereby instruct you to cancel the standing orders for making deposits to the deposit accounts and also not to renew the deposits for an additional period, and to withdraw the balances standing to our credit in the deposit accounts and to credit our current account held with you therewith\.$/) >= 0, `右栏正文一段：${show}`);
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);
 if (failed.length) {
