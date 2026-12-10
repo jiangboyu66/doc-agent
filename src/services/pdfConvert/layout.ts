@@ -4561,9 +4561,22 @@ function mergeSplitParagraphs(blocks: Block[], ctx: Ctx) {
     const heads = parts.slice(0, -1).map((t) => t.trim());
     return heads.some(Boolean) && heads.every((t) => !t || BULLET.test(t) || CLAUSE_LABEL.test(t)) && /\S/.test(parts[parts.length - 1]);
   };
+  // 日文权利要求按要素分行排，最后一个要素停在页末、下一页页首一行写完这句（"…前記入力画像フレームを補正する" /
+  // "請求項4に記載の映像処理装置。"）：页内的同样两行按要素规则（element）接成一段，跨页时上一段末行没排满、
+  // 原来一律不接，"根据权利要求4所述的视频处理装置"被拆到下一段，从属关系读不清（2026-12-10 会话 f0c400b3，
+  // WO2017038541A1 第5、14项）。与页内同一规则：上一段以逗号结束，或以平假名结束（句子没写完）而下一段第一句不长于
+  // 一行、写完这句，或以格助词开头；下一段从上一段正文左边界到缩进三个字之间起排，不以编号、段落号开头
+  const elementCont = (a: Para, at: string, b: Para, bt: string) => {
+    if (ctx.mode !== "flow" || !CJK.test(at.slice(-1)) || /^[\[［【〔(（]/.test(bt)) return false;
+    const first = bt.match(/^[^。．]*[。．]/)?.[0].replace(/\s+/g, "");
+    if (!(/[、，,]$/.test(at) || (/[\u3041-\u3096]$/.test(at) && ((!!first && first.length <= 40) || /^[をにがでへ]/.test(bt))))) return false;
+    const left = b.indLeft + Math.min(0, b.firstLine);
+    return left >= a.indLeft - 1.5 && left <= a.indLeft + 3 * Math.max(a.size, b.size);
+  };
   const canMerge = (a: Para, b: Para) => {
-    if (!a.lastFull || (a.tabs.length && !a.labelTab && !labelTabsOnly(a)) || b.tabs.length || b.floats?.length) return false;
+    if ((a.tabs.length && !a.labelTab && !labelTabsOnly(a)) || b.tabs.length || b.floats?.length) return false;
     const at = textOfPara(a).trimEnd(), bt = textOfPara(b).trimStart();
+    if (!a.lastFull && !elementCont(a, at, b, bt)) return false;
     // 下一页页首只剩一行续行时，左右的空白可能恰好接近对称，被误判成居中：
     // 上一段在句子中间断开、这一行以句末标点收尾，仍是续行（居中的标题不以句号结尾）
     const strayCenter = b.align === "center" && !b.runs.some((r) => r.br) && /[。.!?！？；;]["'”’)\]]?$/.test(bt) && !/[.!?。！？:：；;]["'”’)\]]?$/.test(at);

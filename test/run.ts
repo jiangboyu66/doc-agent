@@ -2096,6 +2096,32 @@ await test("扫描表单按标准答案逐项核对（scan-form.truth.json，生
   eq(JSON.stringify(extra.map((b) => [Math.round(b.x * 10) / 10, Math.round(b.y * 10) / 10, b.text])), "[]", "没有多出来的框");
 });
 
+await test("扫描表单的栏（scan-form-columns.pdf，2026-12-10 会话 f0c400b3 WO2017038541A1 检索报告）：C 栏上下对齐、各自独占一格的类别 \"A\"（文字层没有）取出来；电话号码里挨着取出的词的数字接进这个词，\"1—1101\" 取成一个，不再散落在格线图里；只有一个的独占一格的字形留在图里", async () => {
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const { extractPdf } = await import("../src/services/pdfConvert/extract.js");
+  const pdf = await fixture("scan-form-columns.pdf");
+  const [pg] = await extractPdf(pdf, { scanBlocks: true });
+  const words = pg.scan?.formWords?.pieces ?? [];
+  const show = JSON.stringify(words.map((w) => [w.x0, w.y0, w.x1, w.glyphs].map((v) => Math.round(v))));
+  const category = words.filter((w) => w.x0 > 60 && w.x1 < 80);
+  eq(category.length, 3, `类别栏的三个 A 都取出：${show}`);
+  assert(category.every((w, i) => w.line && Math.abs(w.line.baseline - [165, 225, 285][i]) < 1), "各带着同一行文献名的基线");
+  const phone = words.filter((w) => w.y0 > 400 && w.y1 < 412 && w.x0 > 180 && w.x1 < 260);
+  eq(phone.length, 1, `"1—1" 与 "1 0 1" 取成一个词：${show}`);
+  assert(phone[0].glyphs === 6 && phone[0].x0 < 192 && phone[0].x1 > 240, `一直接到最后一个 "1"：${show}`);
+  assert(words.some((w) => w.y0 > 400 && w.x0 > 300 && w.x0 < 312), `分机号后面的 "1" 照旧取出：${show}`);
+  assert(!words.some((w) => w.x0 > 495 && w.x1 < 510), `右边一栏孤零零的 "X" 留在图里：${show}`);
+  const { data, report } = await pdfToDocx(pdf, { mode: "flow", scanBlocks: true });
+  eq(report.textCoverage, 1, "文字完整性");
+  const xml = new ZipPackage(data).readText("word/document.xml");
+  const boxes = [...xml.matchAll(/<w:txbxContent>([\s\S]*?)<\/w:txbxContent>/g)].map((m) => ({ text: m[1].replace(/<[^>]+>/g, ""), glyphs: (m[1].match(/name="pdf2word-glyph/g) ?? []).length }));
+  const tel = boxes.filter((b) => b.text.includes("Telephone"));
+  eq(tel.length, 1, "电话号码一行");
+  eq(tel[0].glyphs, 1, `号码后半段 "1—1101" 是框里的一个字形：${JSON.stringify(tel)}`);
+  assert(/^Telephone No\. 03—358\s+Ext\. 3 5 8$/.test(tel[0].text), `字形放在 "358" 与 "Ext." 之间：${tel[0].text}`);
+  eq(boxes.filter((b) => !b.text.trim() && b.glyphs === 1).length, 4, "三个类别字母、分机号的末位各自一个框");
+});
+
 // ---- 表单分框（formCutMap）的函数级测试：行由下面的小工具搭出来，与 pdf2word 交给它的行同样的字段 ----
 type FormW = [number, string, number];
 const formSpan = (x0: number, x1: number, text: string, y: number, size: number) =>
@@ -3619,6 +3645,10 @@ await test("识别文字层上的日文专利（scan-ocr-patent.pdf，2026-12-04
   one("[請求項1]", "を備える映像処理装置。", "取得部と、前記視点位置情報");
   one("[請求項2]", "請求項1に記載の映像処理装置。", "であり、前記時間情報");
   eq(paras.filter((x) => /^(\[0286\])?\(1[01]\)$/.test(x)).length, 2, "構成的编号 (10)(11) 仍各自成段");
+  // 最后一个要素停在页末、末行没排满，下一页页首一行写完这句：同一项权利要求（2026-12-10 会话 f0c400b3）
+  one("[請求項3]", "補正する請求項2に記載の映像処理装置。", "光軸");
+  assert(!paras.includes("請求項2に記載の映像処理装置。"), "下一页页首的 \"請求項2に記載の…\" 不另成一段");
+  one("[請求項4]", "請求項3に記載の映像処理装置。");
 });
 
 await test("水印（watermark-confidential.pdf，2026-12-04 会话 c33c9324 SONGS 保密协议）：每页同一位置、浅灰半透明、以字形轮廓画出的斜放 CONFIDENTIAL 写进页眉，衬在文字下方、按页面绝对坐标，每页都有；压在正文上的页不再当零散图形丢掉，字少的末页不再连同下面的文件编号渲染成正文里的图片", async () => {

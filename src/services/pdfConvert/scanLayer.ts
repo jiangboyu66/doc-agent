@@ -454,6 +454,16 @@ export function splitScan(gray: Gray, box: Box, texts: TextBox[], opts: { blocks
     const lifted = new Uint8Array(comps.length + 1);
     const out: ScanPiece[] = [];
     const take: Array<{ b: Box; m: typeof gl; line: ScanPiece["line"] }> = [];
+    // 竖线：线框和页上其他的框（右上角的"国际申请号"小框）都算
+    const graphics = pieces.filter((p) => p.kind === "graphic");
+    split.formRules = traceRules(data, w, h, box, graphics, "v", 14);
+    split.formHRules = traceRules(data, w, h, box, graphics, "h", 40);
+    // 独占一格、同一行的文字在竖线另一边（检索报告 C 栏的类别 "A"：文字层没有它，同一行的文献名在右边一格）
+    const acrossRule = (b: Box, t: { x0: number; x1: number }) => {
+      const cy = (b.y0 + b.y1) / 2, gx0 = Math.min(b.x1, t.x1), gx1 = Math.max(b.x0, t.x0);
+      return split.formRules!.some((r) => Math.min(r.y0, r.y1) <= cy && Math.max(r.y0, r.y1) >= cy && ruleXAt(r, cy) > gx0 && ruleXAt(r, cy) < gx1);
+    };
+    const lone: Array<{ b: Box; m: typeof gl; line: NonNullable<ScanPiece["line"]> }> = [];
     for (const ids of words.values()) {
       const m = ids.map((i) => gl[i]);
       const b = { x0: Math.min(...m.map((o) => o.x0)), y0: Math.min(...m.map((o) => o.y0)), x1: Math.max(...m.map((o) => o.x1)), y1: Math.max(...m.map((o) => o.y1)) };
@@ -480,10 +490,50 @@ export function splitScan(gray: Gray, box: Box, texts: TextBox[], opts: { blocks
       // （2026-11-29 WO2017038541A1 检索报告："G06T5/50" 的 6、"04.10.2016" 的 1）。
       // 独占一格的单个字形（类别栏的 "A"、复选框）不挨着文字，照旧留在图里
       const near = nearText(b);
-      if (!near || near.gap > 1.2 * near.line.size || hh < 0.4 * near.line.size || hh > 1.4 * near.line.size) continue;
+      if (!near || hh < 0.4 * near.line.size || hh > 1.4 * near.line.size) continue;
       // 空心的方框（复选框、复选框的一半）不是漏认的字：留在图里
       if (m.length === 1 && hollowBox(m[0])) continue;
-      take.push({ b, m, line: near.line });
+      if (near.gap <= 1.2 * near.line.size) take.push({ b, m, line: near.line });
+      else if (m.length === 1) {
+        // 独占一格的单个字形：同一行的文字在竖线另一边、像一个字（宽不超过字高的一倍三），先记下，同一栏里有两个以上才取（见下）
+        const ww = b.x1 - b.x0;
+        if (ww >= 0.25 * hh && ww <= 1.3 * hh) {
+          const t = real.find((u) => Math.abs(u.baseline - near.line.baseline) < 0.01 && Math.abs(u.size - near.line.size) < 0.01 && Math.max(u.x0 - b.x1, b.x0 - u.x1) === near.gap);
+          if (t && acrossRule(b, t)) lone.push({ b, m, line: near.line });
+        }
+      }
+    }
+    // 一栏里上下对齐的独占一格的单个字形（中心横向相差不到半个字、字高相差不到两成五），两个以上：检索报告 C 栏、各篇文献的
+    // 类别 "A""X""Y"。文字层漏了它们，原来照旧留在格线图里，译文那一栏看不到第 2、3 篇对比文献的类别标记，只在垫底的图上
+    // （2026-12-10 会话 f0c400b3，WO2017038541A1 两页检索报告）。只有一个的（格里的勾、记号）照旧留在图里
+    for (const it of lone) {
+      const cxi = (it.b.x0 + it.b.x1) / 2, hi = it.b.y1 - it.b.y0;
+      const column = lone.filter((o) => Math.abs((o.b.x0 + o.b.x1) / 2 - cxi) <= 0.5 * it.line.size && Math.abs(o.b.y1 - o.b.y0 - hi) <= 0.25 * hi);
+      if (column.length >= 2) take.push(it);
+    }
+    // 挨着取出的词的字形（同一行、相隔不超过一个字号）也取出来，取出的词就此接成一个：数字间距大的号码，文字层只认出了前半段
+    // （"電話番号 0 3—3 5 8" 之后的 "1—1" 与 "1 0 1"），"1—1" 挨着文字层取了出来，"1 0 1" 离文字层远，照旧留在格线图里，
+    // 译文成了 "03-3581-1" 加上散落的 "101"（2026-12-10 会话 f0c400b3 检索报告第 2 页）
+    const taken = new Set(take.flatMap(({ m }) => m.map((o) => o.id)));
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const ids of words.values()) {
+        const m = ids.map((i) => gl[i]);
+        if (m.some((o) => taken.has(o.id)) || m.reduce((n, o) => n + o.n, 0) < 6) continue;
+        const b = { x0: Math.min(...m.map((o) => o.x0)), y0: Math.min(...m.map((o) => o.y0)), x1: Math.max(...m.map((o) => o.x1)), y1: Math.max(...m.map((o) => o.y1)) };
+        const hh = b.y1 - b.y0, cy = (b.y0 + b.y1) / 2;
+        if (m.length === 1 && hollowBox(m[0])) continue;
+        const host = take.find(({ b: t, line }) => !!line && cy >= t.y0 && cy <= t.y1 && hh >= 0.4 * line.size && hh <= 1.4 * line.size &&
+          Math.max(t.x0 - b.x1, b.x0 - t.x1) >= -0.1 * line.size && Math.max(t.x0 - b.x1, b.x0 - t.x1) <= 1.2 * line.size);
+        if (!host) continue;
+        // 词与文字层之间不能有文字（取出的词接到文字层那一侧以外）
+        const x0 = Math.min(host.b.x0, b.x0), x1 = Math.max(host.b.x1, b.x1);
+        if (real.some((t) => t.x0 < x1 && t.x1 > x0 && t.y0 < cy && t.y1 > cy)) continue;
+        host.b = { x0, y0: Math.min(host.b.y0, b.y0), x1, y1: Math.max(host.b.y1, b.y1) };
+        host.m = [...host.m, ...m];
+        for (const o of m) taken.add(o.id);
+        grew = true;
+      }
     }
     // 句点、小数点：挨着取出的词（同一行、横向相距不超过 2 pt、在词的下半部）就跟它一起取出；两边都是文字层的数字的，
     // 作为 "." 写回文字层（见 pointAt）
@@ -508,10 +558,6 @@ export function splitScan(gray: Gray, box: Box, texts: TextBox[], opts: { blocks
       out.push(cut(b, "glyphs", m.length, line));
       for (const o of m) lifted[o.id] = 1;
     }
-    // 竖线：线框和页上其他的框（右上角的"国际申请号"小框）都算
-    const graphics = pieces.filter((p) => p.kind === "graphic");
-    split.formRules = traceRules(data, w, h, box, graphics, "v", 14);
-    split.formHRules = traceRules(data, w, h, box, graphics, "h", 40);
     const marks: Box[] = [];
     for (const ids of words.values()) {
       const m = ids.map((i) => gl[i]);
