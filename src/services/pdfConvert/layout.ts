@@ -2971,6 +2971,44 @@ function spliceFilledValues(spans: Span[]): Span[] {
 
 type LineSide = "cross" | "two" | "L" | "R";
 
+/**
+ * 分栏区域末尾、在左栏范围里却排在两栏之后的几行（信函正文分两栏，末尾的 "Yours faithfully," 落在左栏范围里、签署表上方）：
+ * 按栏读，它们被读在右栏之前，译文里“谨上”插进了第 19 条那句话的中间（Bank Leumi 销户指示第 11 页，2026-12-11）。
+ * 判断：左栏某一行话没说完（行末不是句号、冒号、分号、问号、叹号），下面隔着一个空行；右栏第一行小写字母开头，接着这句话往下说——
+ * 左栏的文字在这一行就转到了右栏。这一行下面的几行（最多 4 行，都只在左栏、都低于右栏的最后一行）不在两栏的文字流里，
+ * 是两栏之后的通栏文字。这几行与栏内正文同一字号（页底小字的注释另有规则），且本页这一段下面没有别的左栏正文
+ * （左栏在表格、图下面接着排时，表题上面那行没说完的话接在表格下面，不是接到右栏：outlined-table）。
+ * 返回 seg 末尾这样的行数（没有时 0）
+ */
+function afterColumns(seg: Line[], ks: LineSide[], x: number): number {
+  const side = (l: Line, left: boolean) => l.spans.filter((s) => ((s.x0 + s.x1) / 2 < x) === left).sort((p, q) => p.x0 - q.x0);
+  const rIdx = ks.flatMap((k, n) => (k === "R" || k === "two" ? [n] : []));
+  if (!rIdx.length) return 0;
+  const rBottom = Math.max(...rIdx.map((n) => seg[n].bottom));
+  // 末尾只在左栏、低于右栏最后一行的几行
+  let t = seg.length;
+  while (t > 0 && ks[t - 1] === "L" && seg[t - 1].top > rBottom) t--;
+  // 从下往上找空行：空行下面（最多 4 行）是候选，空行上面最近的一行左栏文字是转到右栏的那一行
+  for (let s = seg.length - 1; s >= Math.max(t, seg.length - 4, 1); s--) {
+    let p = s - 1;
+    while (p >= 0 && ks[p] === "R") p--;
+    if (p < 0) return 0;
+    const left = side(seg[p], true);
+    if (seg[s].top - Math.max(...left.map((sp) => sp.bottom)) <= 0.8 * seg[s].size) continue;
+    // 与栏内正文同一字号：页底小字的注释、DOI（期刊首页）不在此列，由首页栏底注释的规则处理
+    const bodySize = Math.max(...left.map((sp) => sp.size));
+    if (seg.slice(s).some((l) => l.size < 0.92 * bodySize || l.size > 1.15 * bodySize)) return 0;
+    const prevText = left.map((sp) => sp.text).join(" ").trim().replace(/["'”’)\]）」』]+$/u, "");
+    if (!prevText || /[.!?:;。！？：；]$/u.test(prevText)) return 0;
+    // 右栏第一行，要在这一行之上（右栏顶上）
+    const r0 = rIdx[0];
+    if (r0 >= p) return 0;
+    const rText = side(seg[r0], false).map((sp) => sp.text).join(" ").trim().replace(/^["'“‘(（]+/u, "");
+    return /^[a-z]/.test(rText) ? seg.length - s : 0;
+  }
+  return 0;
+}
+
 function classify(l: Line, x: number): LineSide {
   if (l.spans.some((s) => s.x0 < x - 1 && s.x1 > x + 1)) return "cross";
   const left = l.spans.filter((s) => (s.x0 + s.x1) / 2 < x), right = l.spans.filter((s) => (s.x0 + s.x1) / 2 >= x);
@@ -3937,7 +3975,12 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
         const colW = (gutter.g0 - left);
         const sideBody = !!onlySide && seg.length >= 3 && seg.every((l) => l.size <= mathCtx.bodySize * 1.15) &&
           seg.filter((l) => l.x1 - l.x0 > 0.85 * colW).length >= 2 && seg.every((l) => l.x1 - l.x0 < 1.05 * colW);
-        if (two >= 2 || edge >= 2 || both || facing || sideBody) for (let k = i; k < j; k++) colLine[k] = true;
+        if (two >= 2 || edge >= 2 || both || facing || sideBody) {
+          // 本页这一段下面还有左栏的正文：左栏没有到头，不判断
+          const leftGoesOn = lines.slice(j).some((l, k) => (kinds[j + k] === "L" || kinds[j + k] === "two") && !inMarginZone(l.top, l.bottom));
+          const tail = leftGoesOn ? 0 : afterColumns(seg, ks, gutter.x);
+          for (let k = i; k < j - tail; k++) colLine[k] = true;
+        }
         i = j;
       }
     }

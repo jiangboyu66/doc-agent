@@ -4054,6 +4054,23 @@ await test("拍照页上浅的标点与竖列上方的短行（scan-photo-points
   eq(missing.length, 0, `浅标点都画进块图：缺 ${missing.join("、")}`);
 });
 
+await test("信函末尾的 \"Yours faithfully,\"（letter-close-columns.pdf，2026-12-11 会话 0ed9a68d Bank Leumi 销户指示第 11 页）：左栏第 19 条的话接到右栏顶上，两栏之下左栏范围里的 \"Yours faithfully,\" 排在两栏之后，不夹在第 19 条中间；第 19 条正文是一段；对照页左栏末尾以句号收尾、下面隔空行的一段仍在右栏之前", async () => {
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const { data } = await pdfToDocx(await fixture("letter-close-columns.pdf"), { mode: "flow" });
+  const xml = docXml(data);
+  const texts = [...xml.matchAll(/<w:p[ >][\s\S]*?<\/w:p>/g)].map((m) => [...m[0].matchAll(/<w:t[^>]*>([^<]*)<\/w:t>/g)].map((t) => t[1]).join("")).filter((t) => t.trim());
+  const show = JSON.stringify(texts.map((t) => t.slice(0, 50)));
+  const at = (re: RegExp) => texts.findIndex((t) => re.test(t));
+  const yours = at(/^Yours faithfully,$/), last = at(/^All the confirmations and instructions/), name = at(/^Name$/);
+  assert(yours >= 0 && last >= 0, `两处都在：${show}`);
+  assert(yours > last, `"Yours faithfully," 在第 22 条之后：${show}`);
+  assert(name < 0 || name > yours, `签署表在 "Yours faithfully," 之后：${show}`);
+  assert(at(/^The address to which any notices will be sent in connection with our accounts after the closure thereof will be our last address recorded in the Bank’s records\./) >= 0, `第 19 条正文是一段：${show}`);
+  // 对照页：左栏末尾以句号收尾，隔空行的一段比右栏低，仍按栏读（先左栏后右栏）
+  const left = at(/^Final left paragraph/), right = at(/^The Bank may correct an error/);
+  assert(left >= 0 && right > left, `对照页仍按栏读：${show}`);
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);
 if (failed.length) {
