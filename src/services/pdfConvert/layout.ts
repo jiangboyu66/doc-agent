@@ -1493,6 +1493,17 @@ const proseLines = new WeakSet<Line>();
 /** 表单页文本框里的行（lineBoxes）：框里只有普通空格，开头的编号、符号也不加制表符 */
 const formBoxLines = new WeakSet<Line>();
 
+/**
+ * 识别文字层（扫描件）里被拆成单个字母的英文短词：OCR 把字母间距稍大的 "to""of""is""be" 认成两个词，片段里写成 "t o""o f"
+ * （2026-12-16 WO2017038541A1 首页摘要 18 处）。两端对齐以后每个空格都被撑开，"t   o   a   video" 比原文还散。
+ * 只拼小写单字母、拼成的是常用的两字母英文词的（"a" 本身是词，"t o a" 拼成 "to a"）；数字、大写、三个字母以上的词不动
+ */
+const OCR_PAIRS = new Set(["to", "of", "is", "it", "in", "on", "at", "by", "be", "as", "or", "an", "if", "no", "so", "do", "up", "we", "us"]);
+export function joinOcrLetters(text: string): string {
+  if (!/(?:^|[^A-Za-z]) ?[a-z] [a-z](?![A-Za-z])/.test(text)) return text;
+  return text.replace(/(^|[^A-Za-z])([a-z]) ([a-z])(?![A-Za-z])/g, (m, pre: string, a: string, b: string) => (OCR_PAIRS.has(a + b) ? pre + a + b : m));
+}
+
 function markProseLines(lines: Line[], r: Region, edges: number[], ctx?: Ctx): void {
   // 两种排版都要分清词距与制表间距：原来只在可编辑排版下判断，逐页保留排版把两端对齐撑开的词距、识别文字层参差的词距
   // 全写成制表符；Word 不把制表符前面的字撑开，一行的空余全落在制表符上，行中间空出一大截（2026-12-16 WO2017038541A1
@@ -2121,7 +2132,13 @@ function buildPara(lines: Line[], r: Region, blockEdge: number, ctx: Ctx): Para 
           const isLastSeg = !l.spans.slice(si + 1).some((o, k) => o.x0 - l.spans[si + k].x1 > Math.max(1.2 * l.size, 12));
           const bodyStart = lines.length > 1 && li === 0;
           // 画到右边的填写线（"Title:⇥______"）照样从线的起点排，与上一行"Name: ______"的线一样
-          const tab: TabStop = isLastSeg && !bodyStart && !s.fill && r.x1 - l.x1 <= 3 && !r.cell
+          // 最后一段是一句正文（扫描件 "(57)⇥Abstract:⇥[Th]e present technology pertains to a video"，"Th" 只在图里）：从原位置
+          // 左对齐排起。设成右对齐制表位时，Word 里正文比原文窄一点，整段就被推到右边，"Th" 与 "e present" 之间空出一大截
+          // （2026-12-16 WO2017038541A1 首页）
+          // 只看占了大半行、四个词以上的末段；靠右的时间、金额、编号（"11:00 p.m. on Wednesday, 9 December"）仍右对齐，不会被挤到下一行
+          const tailWords = l.spans.slice(si).map((o) => o.text).join(" ").trim().split(/\s+/).length;
+          const prose = tailWords >= 4 && l.x1 - s.x0 > 0.5 * (r.x1 - r.x0);
+          const tab: TabStop = isLastSeg && !bodyStart && !s.fill && r.x1 - l.x1 <= 3 && !r.cell && !prose
             ? { pos: Math.round((Math.min(l.x1, r.x1) - r.x0) * 20) / 20, align: "right" }
             : { pos: Math.round((s.x0 - r.x0) * 20) / 20, align: "left" };
           if (!tabs.some((t) => Math.abs(t.pos - tab.pos) < 1)) tabs.push(tab);
@@ -3254,6 +3271,8 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
   // 识别渲染区域时会从页面中移除元素：在副本上进行，原始提取结果保持不变（用于完整性校验、失败时回退）
   // 识别时会从页面中移除元素、插入行内公式：总在副本上进行，失败回退时原始结果不受影响
   const pages = pages0.map((p) => ({ ...p }));
+  // 识别文字层把短词拆成一个个字母（"t o a video"、"i t i s possible"、"o f"、"b e applied"）：拼回原词
+  for (const pg of pages) if (pg.scan) pg.spans = pg.spans.map((sp) => { const text = joinOcrLetters(sp.text); return text === sp.text ? sp : { ...sp, text }; });
   const allText = pages0.map((p) => p.spans.map((s) => s.text).join(" ")).join("\n");
   const ctx: Ctx = { mode: opts.mode ?? "exact", spacing: new Map(), words: collectWords(allText), hyphenated: new Set(), counts: wordCounts(allText), softHyphens: 0 };
   // 行尾断开的写法不算"本身带连字符"：只收集行中间出现的

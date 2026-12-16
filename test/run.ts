@@ -3681,6 +3681,17 @@ await test("识别文字层的逐页保留排版（scan-ocr-patent.pdf，2026-12
   }
 });
 
+await test("识别文字层拆开的短词（2026-12-16 WO2017038541A1 首页摘要 \"t o a video\"、\"i t i s possible\"）：拼回常用的两字母英文词，其余不动", async () => {
+  const { joinOcrLetters } = await import("../src/services/pdfConvert/layout.js");
+  eq(joinOcrLetters("t o a video"), "to a video", "t o a");
+  eq(joinOcrLetters("i t i s possible"), "it is possible", "i t i s");
+  eq(joinOcrLetters("o f interest"), "of interest", "o f");
+  eq(joinOcrLetters("b e applied, o n a subject"), "be applied, on a subject", "b e、o n");
+  eq(joinOcrLetters("x y z"), "x y z", "不是常用词的字母不拼");
+  eq(joinOcrLetters("0 1 interest"), "0 1 interest", "数字不拼");
+  eq(joinOcrLetters("Section 3 a b c"), "Section 3 a b c", "编号不拼");
+});
+
 await test("水印（watermark-confidential.pdf，2026-12-04 会话 c33c9324 SONGS 保密协议）：每页同一位置、浅灰半透明、以字形轮廓画出的斜放 CONFIDENTIAL 写进页眉，衬在文字下方、按页面绝对坐标，每页都有；压在正文上的页不再当零散图形丢掉，字少的末页不再连同下面的文件编号渲染成正文里的图片", async () => {
   const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
   const { data, report } = await pdfToDocx(await fixture("watermark-confidential.pdf"), { mode: "flow" });
