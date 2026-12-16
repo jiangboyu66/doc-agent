@@ -1869,7 +1869,8 @@ await test("文字替换式扫描件（scan-text.pdf，WIPO 专利小册子的�
   // 逐行一致模式不重排文字，整页图照旧垫在文字下面；没有文字层的页同样要归类、标出
   const exact = await read("exact");
   eq(exact.report.textCoverage, 1, "exact：文字完整性");
-  eq(JSON.stringify(exact.report.scanPages), JSON.stringify({ text: [], picture: [4], unread: [5] }), "exact：各页的归类");
+  // 表单页（第 6 页）与可编辑排版一样按表单处理（格线图垫底、文字放进原位文本框），归为文字页（2026-12-16）
+  eq(JSON.stringify(exact.report.scanPages), JSON.stringify({ text: [6], picture: [4], unread: [5] }), "exact：各页的归类");
   eq((exact.xml.match(/behindDoc="1"/g) ?? []).length, 4, "exact：有文字的 4 页仍以整页图衬底");
   eq((exact.xml.match(/name="pdf2word-page 5"/g) ?? []).length, 1, "exact：没读出来的页也标出");
   // 没有画布时结果相同（表单页不再靠渲染）
@@ -3649,6 +3650,46 @@ await test("识别文字层上的日文专利（scan-ocr-patent.pdf，2026-12-04
   one("[請求項3]", "補正する請求項2に記載の映像処理装置。", "光軸");
   assert(!paras.includes("請求項2に記載の映像処理装置。"), "下一页页首的 \"請求項2に記載の…\" 不另成一段");
   one("[請求項4]", "請求項3に記載の映像処理装置。");
+});
+
+await test("识别文字层的逐页保留排版（scan-ocr-patent.pdf，2026-12-16 WO2017038541A1 首页 (84)(57) 一行里一大截空白）：两端对齐撑开的识别文字行，词距、没认出的字留下的空隙不当成制表符，只有段落号后面一个制表符", async () => {
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const { data, report } = await pdfToDocx(await fixture("scan-ocr-patent.pdf"), { mode: "exact" });
+  eq(report.textCoverage, 1, `文字完整性，缺失：${report.missing}`);
+  const xml = new ZipPackage(data).readText("word/document.xml");
+  const paras = (xml.match(/<w:p [^>]*>[\s\S]*?<\/w:p>/g) ?? []).map((p) => p.replace(/<w:tab\/>/g, "\t").replace(/<[^>]+>/g, "")).filter((t) => t.trim());
+  const bad = paras.filter((t) => /\t/.test(t.replace(/^\s*\[[^\]]+\]\t/, "")));
+  eq(bad.length, 0, `段落号以外不应有制表符：${bad.map((t) => t.slice(0, 40)).join(" / ")}`);
+  const ref = paras.find((t) => t.includes("Szeliski"));
+  assert(ref && /Richard Szeliski, Photo tourism/.test(ref), `引用文献的英文词用空格隔开：${ref?.slice(0, 80)}`);
+  // 可编辑排版本来就这样判断：逐页保留排版与它一致以后，可编辑排版的结果不变
+  {
+    const { data } = await pdfToDocx(await fixture("split-clauses.pdf"), { mode: "exact" });
+    const t = new ZipPackage(data).readText("word/document.xml").replace(/<w:tab\/>/g, "\t").replace(/<[^>]+>/g, "");
+    assert(t.includes("therefor,inventions, discoveries, improvements, concepts,"), "两端对齐撑开的正文行（split-clauses.pdf）在逐页保留排版里也用空格");
+  }
+  // 扫描图上没认出的字（"document number ▣ of the series"，字留在垫底的扫描图上）：这处空隙仍是制表符，后面的字不往前挪去压住它；
+  // 表单页与可编辑排版一样：格线图垫底，每行文字一个原位文本框，格里没认出的词作为小图片放回那一行
+  {
+    const { data } = await pdfToDocx(await fixture("scan-text.pdf"), { mode: "exact" });
+    const xml = new ZipPackage(data).readText("word/document.xml");
+    const t = xml.replace(/<wp:inline[\s\S]*?<\/wp:inline>/g, "[IMG]").replace(/<w:tab\/>/g, "\t").replace(/<[^>]+>/g, "");
+    assert(t.includes("document number\tof the series"), "扫描图上留着字的空隙仍是制表符");
+    eq((xml.match(/name="pdf2word-form 6"/g) ?? []).length, 1, "逐页保留排版的表单页也是格线图垫底");
+    const boxes = (xml.match(/<w:txbxContent>[\s\S]*?<\/w:txbxContent>/g) ?? []).map((b) => b.replace(/<wp:inline[\s\S]*?<\/wp:inline>/g, "[IMG]").replace(/<[^>]+>/g, ""));
+    assert(boxes.some((b) => /listed in the\s*\[IMG\]\s*to it/.test(b)), "表单格里没认出的词作为小图片留在那一行的文本框里");
+  }
+});
+
+await test("识别文字层拆开的短词（2026-12-16 WO2017038541A1 首页摘要 \"t o a video\"、\"i t i s possible\"）：拼回常用的两字母英文词，其余不动", async () => {
+  const { joinOcrLetters } = await import("../src/services/pdfConvert/layout.js");
+  eq(joinOcrLetters("t o a video"), "to a video", "t o a");
+  eq(joinOcrLetters("i t i s possible"), "it is possible", "i t i s");
+  eq(joinOcrLetters("o f interest"), "of interest", "o f");
+  eq(joinOcrLetters("b e applied, o n a subject"), "be applied, on a subject", "b e、o n");
+  eq(joinOcrLetters("x y z"), "x y z", "不是常用词的字母不拼");
+  eq(joinOcrLetters("0 1 interest"), "0 1 interest", "数字不拼");
+  eq(joinOcrLetters("Section 3 a b c"), "Section 3 a b c", "编号不拼");
 });
 
 await test("水印（watermark-confidential.pdf，2026-12-04 会话 c33c9324 SONGS 保密协议）：每页同一位置、浅灰半透明、以字形轮廓画出的斜放 CONFIDENTIAL 写进页眉，衬在文字下方、按页面绝对坐标，每页都有；压在正文上的页不再当零散图形丢掉，字少的末页不再连同下面的文件编号渲染成正文里的图片", async () => {

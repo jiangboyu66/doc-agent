@@ -1493,8 +1493,24 @@ const proseLines = new WeakSet<Line>();
 /** 表单页文本框里的行（lineBoxes）：框里只有普通空格，开头的编号、符号也不加制表符 */
 const formBoxLines = new WeakSet<Line>();
 
+/**
+ * 识别文字层（扫描件）里被拆成单个字母的英文短词：OCR 把字母间距稍大的 "to""of""is""be" 认成两个词，片段里写成 "t o""o f"
+ * （2026-12-16 WO2017038541A1 首页摘要 18 处）。两端对齐以后每个空格都被撑开，"t   o   a   video" 比原文还散。
+ * 只拼小写单字母、拼成的是常用的两字母英文词的（"a" 本身是词，"t o a" 拼成 "to a"）；数字、大写、三个字母以上的词不动
+ */
+const OCR_PAIRS = new Set(["to", "of", "is", "it", "in", "on", "at", "by", "be", "as", "or", "an", "if", "no", "so", "do", "up", "we", "us"]);
+export function joinOcrLetters(text: string): string {
+  if (!/(?:^|[^A-Za-z]) ?[a-z] [a-z](?![A-Za-z])/.test(text)) return text;
+  return text.replace(/(^|[^A-Za-z])([a-z]) ([a-z])(?![A-Za-z])/g, (m, pre: string, a: string, b: string) => (OCR_PAIRS.has(a + b) ? pre + a + b : m));
+}
+
 function markProseLines(lines: Line[], r: Region, edges: number[], ctx?: Ctx): void {
-  if (ctx?.mode !== "flow" || !lines.length) return;
+  // 两种排版都要分清词距与制表间距：原来只在可编辑排版下判断，逐页保留排版把两端对齐撑开的词距、识别文字层参差的词距
+  // 全写成制表符；Word 不把制表符前面的字撑开，一行的空余全落在制表符上，行中间空出一大截（2026-12-16 WO2017038541A1
+  // 首页 (84)(57)，LTB-v1 测试集）。逐页保留排版每行以换行结束、两端对齐，写成空格同样撑满到原来的右边界
+  // 逐页保留排版下的扫描表单页（检索报告）：整页格线图垫在文字下面，左右并排的两栏说明之间只隔着与词距差不多宽的空白，
+  // 认不出哪处是栏间距；按原样每处宽空隙一个制表位，各栏的字留在格线图上原来的位置（可编辑排版按格切成文本框，见 lineBoxes）
+  if (!lines.length || formScanPage) return;
   const limit = (l: Line) => Math.max(1.2 * l.size, 12);
   const gapsOf = (l: Line) => {
     const out: Array<{ x0: number; x1: number }> = [];
@@ -1502,6 +1518,11 @@ function markProseLines(lines: Line[], r: Region, edges: number[], ctx?: Ctx): v
     return out;
   };
   const wide = lines.map((l) => gapsOf(l).filter((g) => g.x1 - g.x0 > limit(l)));
+  // 空隙里放着按页面坐标定位的图片（扫描件里没认出、只留在图里的字 "number ▣ of the series"，逐页保留排版不把它插回行内）：
+  // 这处空隙给图片占位，仍是制表间距，后面的字留在原位，不往前挪去压住图片
+  const holdsPicture = (l: Line, g: { x0: number; x1: number }) => pageImages.some((im) => im.y1 - im.y0 <= 3 * lineEm(l) &&
+    Math.min(im.y1, l.bottom) - Math.max(im.y0, l.top) > 0 && Math.min(im.x1, g.x1) - Math.max(im.x0, g.x0) > 0.5 * Math.min(im.x1 - im.x0, g.x1 - g.x0));
+  const blocked = lines.map((l, i) => wide[i].some((g) => holdsPicture(l, g)));
   const alignedGap = (i: number, g: { x0: number; x1: number }) => {
     let n = 0;
     for (let j = Math.max(0, i - 3); j <= Math.min(lines.length - 1, i + 3); j++) {
@@ -1565,12 +1586,21 @@ function markProseLines(lines: Line[], r: Region, edges: number[], ctx?: Ctx): v
     // 行首的编号（"(d)⇥(i)⇥The Purchase Price …" 的两个编号）后面是制表间距，不算词距
     const words = l.spans.slice(leadLabels(l)).filter((s) => !s.img && s.text.trim());
     if (words.length < 2) return false;
+    // 撑开的一行在一栏正文里：栏宽不到 15 个字宽的是表格的一格（招股书财务摘要表头 "RMB’000⇥RMB’000"，下一行 "(unaudited)"）
+    if (edge - words[0].x0 < 15 * em) return false;
     const gs = words.slice(1).map((s, k) => s.x0 - words[k].x1);
     const lo = Math.min(...gs);
     if (lo <= 0) return false;
     // 各处词距是同一个值的一倍或两三倍（连打两个空格）
     const mult = gs.map((g) => Math.round(g / lo));
     if (gs.some((g, k) => mult[k] > 3 || Math.abs(g - mult[k] * lo) > Math.max(1, 0.08 * g))) return false;
+    // 片段里自带的词距也该一样被撑开：一个片段里几个词按自然字距排着，片段之间却隔着一大截，是并排的两栏
+    // （招股书时间表 "… allocations to be⇥11:00 p.m. on Wednesday, 9 December"，左边事项、右边时间），不是撑开的一行
+    const sp = Math.min(...words.map((s) => s.spaceW ?? 0.25 * s.size));
+    if (lo > 3 * sp && words.some((s) => {
+      const k = s.text.trim().split(/\s+/).length - 1;
+      return k > 0 && s.natural !== undefined && (s.x1 - s.x0) - s.natural < 0.5 * k * (lo - sp);
+    })) return false;
     // 下一行的第一个词放不进来
     const hang = hangStart(l);
     if (n && !labelHead(n) && Math.abs(lineEm(n) - em) <= 0.15 * em && n.baseline > l.baseline && n.baseline - l.baseline <= 1.75 * em &&
@@ -1584,6 +1614,7 @@ function markProseLines(lines: Line[], r: Region, edges: number[], ctx?: Ctx): v
       Math.abs(lineEm(p) - em) <= 0.15 * em && l.baseline > p.baseline && l.baseline - p.baseline <= 1.75 * em && sameLeft(l, p);
   };
   lines.forEach((l, i) => {
+    if (blocked[i]) return;
     if (wide[i].length && stretchedWrap(i)) { proseLines.add(l); return; }
     if (!wide[i].length || aligned(i)) return;
     const gaps = gapsOf(l).map((g) => g.x1 - g.x0);
@@ -1593,8 +1624,13 @@ function markProseLines(lines: Line[], r: Region, edges: number[], ctx?: Ctx): v
     // 冒号后只有一处宽空隙的是填写栏（"International Application Number:⇥PCT/…"，值靠右排），仍是制表位
     const field = wide[i].length === 1 && l.spans.some((sp, k) => k > 0 && sp.x0 - l.spans[k - 1].x1 > limit(l) && /[:：]\s*$/.test(l.spans[k - 1].text));
     if (ocrLayer && max <= 4 * em && !field) { proseLines.add(l); return; }
-    if (body[i] && gaps.length >= 3 && max <= 3.5 * em) { proseLines.add(l); return; }
-    if (i > 0 && body[i - 1] && continues(lines[i - 1], l) && gaps.length >= 2 && max <= 2.5 * em) { proseLines.add(l); return; }
+    // 两端对齐把一行的每处词距拉得一样宽（连打两个空格的地方宽一倍）；宽窄差两倍以上的是表格一行里的栏间距
+    // （"Registration⇥Classes Registration Renewal"、"Customer⇥28/04/2025 4,640 No⇥Rolling"，2026-12-16 LTB-01 附表）。
+    // 识别文字层的词距按识别框算，本来就参差，不看这一条
+    const lo = Math.min(...gaps.filter((g) => g > 0));
+    const even = ocrLayer || max <= 2.2 * lo;
+    if (even && body[i] && gaps.length >= 3 && max <= 3.5 * em) { proseLines.add(l); return; }
+    if (even && i > 0 && body[i - 1] && continues(lines[i - 1], l) && gaps.length >= 2 && max <= 2.5 * em) { proseLines.add(l); return; }
     const pos = gaps.filter((g) => g > 0).sort((a, b) => a - b);
     const med = pos.length ? pos[Math.floor(pos.length / 2)] : 0;
     const words = l.spans.slice(labelLead(l) ? 1 : 0).filter((s) => !s.img && s.text.trim());
@@ -1792,6 +1828,13 @@ const plainFmt = (f: Omit<Run, "text" | "tab">): Omit<Run, "text" | "tab"> => { 
  * 28 处被写成下标——INID 代码 "(51)""(22)"、日期 "2016年8月23日" 的数字、门牌号（2026-11-28 WO2017038541A1）
  */
 let ocrLayer = false;
+/**
+ * 当前排的这一页按页面坐标定位的图片，以及逐页保留排版下垫在文字下面的扫描图上剩下的墨迹块（没认出的字）：
+ * markProseLines 里放着它们的空隙不是词距
+ */
+/** 当前排的这一页是逐页保留排版下的扫描表单页（见 markProseLines） */
+let formScanPage = false;
+let pageImages: Array<{ x0: number; y0: number; x1: number; y1: number }> = [];
 
 function spanFormat(s: Span, lineSize: number, lineBaseline: number): Omit<Run, "text" | "tab"> {
   let vertAlign: Run["vertAlign"];
@@ -2089,7 +2132,13 @@ function buildPara(lines: Line[], r: Region, blockEdge: number, ctx: Ctx): Para 
           const isLastSeg = !l.spans.slice(si + 1).some((o, k) => o.x0 - l.spans[si + k].x1 > Math.max(1.2 * l.size, 12));
           const bodyStart = lines.length > 1 && li === 0;
           // 画到右边的填写线（"Title:⇥______"）照样从线的起点排，与上一行"Name: ______"的线一样
-          const tab: TabStop = isLastSeg && !bodyStart && !s.fill && r.x1 - l.x1 <= 3 && !r.cell
+          // 最后一段是一句正文（扫描件 "(57)⇥Abstract:⇥[Th]e present technology pertains to a video"，"Th" 只在图里）：从原位置
+          // 左对齐排起。设成右对齐制表位时，Word 里正文比原文窄一点，整段就被推到右边，"Th" 与 "e present" 之间空出一大截
+          // （2026-12-16 WO2017038541A1 首页）
+          // 只看占了大半行、四个词以上的末段；靠右的时间、金额、编号（"11:00 p.m. on Wednesday, 9 December"）仍右对齐，不会被挤到下一行
+          const tailWords = l.spans.slice(si).map((o) => o.text).join(" ").trim().split(/\s+/).length;
+          const prose = tailWords >= 4 && l.x1 - s.x0 > 0.5 * (r.x1 - r.x0);
+          const tab: TabStop = isLastSeg && !bodyStart && !s.fill && r.x1 - l.x1 <= 3 && !r.cell && !prose
             ? { pos: Math.round((Math.min(l.x1, r.x1) - r.x0) * 20) / 20, align: "right" }
             : { pos: Math.round((s.x0 - r.x0) * 20) / 20, align: "left" };
           if (!tabs.some((t) => Math.abs(t.pos - tab.pos) < 1)) tabs.push(tab);
@@ -3222,6 +3271,8 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
   // 识别渲染区域时会从页面中移除元素：在副本上进行，原始提取结果保持不变（用于完整性校验、失败时回退）
   // 识别时会从页面中移除元素、插入行内公式：总在副本上进行，失败回退时原始结果不受影响
   const pages = pages0.map((p) => ({ ...p }));
+  // 识别文字层把短词拆成一个个字母（"t o a video"、"i t i s possible"、"o f"、"b e applied"）：拼回原词
+  for (const pg of pages) if (pg.scan) pg.spans = pg.spans.map((sp) => { const text = joinOcrLetters(sp.text); return text === sp.text ? sp : { ...sp, text }; });
   const allText = pages0.map((p) => p.spans.map((s) => s.text).join(" ")).join("\n");
   const ctx: Ctx = { mode: opts.mode ?? "exact", spacing: new Map(), words: collectWords(allText), hyphenated: new Set(), counts: wordCounts(allText), softHyphens: 0 };
   // 行尾断开的写法不算"本身带连字符"：只收集行中间出现的
@@ -3246,7 +3297,10 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
   const watermark = flow ? takeWatermark(pages) : undefined;
 
   // 扫描页的位图层（见 scanLayer.ts）：可编辑排版下，文字画在位图上面的页不把整页位图垫在文字下面
-  const scanPlan = flow ? planScanPages(pages) : new Map<PageModel, ScanPlan>();
+  // 逐页保留排版只用表单页的做法（格线图垫底、每行文字按原位置一个文本框）：原来表单页的字按普通段落排在整页扫描图上，
+  // 左右并排的两栏说明交错成行、行距撑开，页底的"Name and mailing address of the ISA""Form PCT/ISA/210"被挤到下一页
+  // （2026-12-16 WO2017038541A1 英文检索报告，100 页变 101 页）。其他扫描页照旧整页垫底、文字按段落排
+  const scanPlan = flow ? planScanPages(pages) : new Map([...planScanPages(pages)].filter(([, p]) => p.form));
 
   // 关系图 / 流程图页（diagram.ts）：图形按原样写成 Word 图形，文字放进原位文本框，不参与下面的分栏、表格、正文识别。
   // 多页重复出现在页顶 / 页底同一高度的行（页眉页脚）不放进文本框，照常按页眉页脚处理
@@ -3825,6 +3879,8 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
     const gutter = gutters[pi];
     // 文字层是扫描件的识别结果（字画在扫描图上）：字号、基线逐字抖动，上下标另按更严的条件判断（spanFormat）
     ocrLayer = !!pg.scan;
+    pageImages = [...pg.images, ...(!flow && pg.scan ? pg.scan.pieces : [])];
+    formScanPage = !flow && !!(pg.scan?.formWords || pg.scan?.formRules?.length);
     // 正文的上下界：之外（页眉页脚区域）的图形、图片属于页面装饰，以页面绝对坐标定位
     const inMarginZone = (y0: number, y1: number) => y1 <= bodyTop + 1 || y0 >= bodyBottom - 1;
 
