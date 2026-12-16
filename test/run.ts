@@ -3661,6 +3661,20 @@ await test("识别文字层的逐页保留排版（scan-ocr-patent.pdf，2026-12
   eq(bad.length, 0, `段落号以外不应有制表符：${bad.map((t) => t.slice(0, 40)).join(" / ")}`);
   const ref = paras.find((t) => t.includes("Szeliski"));
   assert(ref && /Richard Szeliski, Photo tourism/.test(ref), `引用文献的英文词用空格隔开：${ref?.slice(0, 80)}`);
+  // 可编辑排版本来就这样判断：逐页保留排版与它一致以后，可编辑排版的结果不变
+  {
+    const { data } = await pdfToDocx(await fixture("split-clauses.pdf"), { mode: "exact" });
+    const t = new ZipPackage(data).readText("word/document.xml").replace(/<w:tab\/>/g, "\t").replace(/<[^>]+>/g, "");
+    assert(t.includes("therefor,inventions, discoveries, improvements, concepts,"), "两端对齐撑开的正文行（split-clauses.pdf）在逐页保留排版里也用空格");
+  }
+  // 扫描图上没认出的字（"document number ▣ of the series"，字留在垫底的扫描图上）：这处空隙仍是制表符，后面的字不往前挪去压住它；
+  // 表单页（检索报告）左右并排的两栏说明之间仍是制表符
+  {
+    const { data } = await pdfToDocx(await fixture("scan-text.pdf"), { mode: "exact" });
+    const t = new ZipPackage(data).readText("word/document.xml").replace(/<w:tab\/>/g, "\t").replace(/<[^>]+>/g, "");
+    assert(t.includes("document number\tof the series"), "扫描图上留着字的空隙仍是制表符");
+    assert(t.includes("listed in the\tto it"), "表单格里扫描图上留着字的空隙仍是制表符");
+  }
 });
 
 await test("水印（watermark-confidential.pdf，2026-12-04 会话 c33c9324 SONGS 保密协议）：每页同一位置、浅灰半透明、以字形轮廓画出的斜放 CONFIDENTIAL 写进页眉，衬在文字下方、按页面绝对坐标，每页都有；压在正文上的页不再当零散图形丢掉，字少的末页不再连同下面的文件编号渲染成正文里的图片", async () => {

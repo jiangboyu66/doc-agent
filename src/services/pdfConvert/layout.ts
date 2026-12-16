@@ -1494,9 +1494,12 @@ const proseLines = new WeakSet<Line>();
 const formBoxLines = new WeakSet<Line>();
 
 function markProseLines(lines: Line[], r: Region, edges: number[], ctx?: Ctx): void {
-  // 逐页保留排版也认识别文字层（扫描件）的正文行：两端对齐撑开的词距、没认出的字留下的空隙按制表符写出，Word 里一行
-  // 中间空出一大截（2026-12-16 WO2017038541A1 首页 (84)(57)）。逐页保留排版每行以换行结束、两端对齐，写成空格同样撑满
-  if ((ctx?.mode !== "flow" && !ocrLayer) || !lines.length) return;
+  // 两种排版都要分清词距与制表间距：原来只在可编辑排版下判断，逐页保留排版把两端对齐撑开的词距、识别文字层参差的词距
+  // 全写成制表符；Word 不把制表符前面的字撑开，一行的空余全落在制表符上，行中间空出一大截（2026-12-16 WO2017038541A1
+  // 首页 (84)(57)，LTB-v1 测试集）。逐页保留排版每行以换行结束、两端对齐，写成空格同样撑满到原来的右边界
+  // 逐页保留排版下的扫描表单页（检索报告）：整页格线图垫在文字下面，左右并排的两栏说明之间只隔着与词距差不多宽的空白，
+  // 认不出哪处是栏间距；按原样每处宽空隙一个制表位，各栏的字留在格线图上原来的位置（可编辑排版按格切成文本框，见 lineBoxes）
+  if (!lines.length || formScanPage) return;
   const limit = (l: Line) => Math.max(1.2 * l.size, 12);
   const gapsOf = (l: Line) => {
     const out: Array<{ x0: number; x1: number }> = [];
@@ -1504,6 +1507,11 @@ function markProseLines(lines: Line[], r: Region, edges: number[], ctx?: Ctx): v
     return out;
   };
   const wide = lines.map((l) => gapsOf(l).filter((g) => g.x1 - g.x0 > limit(l)));
+  // 空隙里放着按页面坐标定位的图片（扫描件里没认出、只留在图里的字 "number ▣ of the series"，逐页保留排版不把它插回行内）：
+  // 这处空隙给图片占位，仍是制表间距，后面的字留在原位，不往前挪去压住图片
+  const holdsPicture = (l: Line, g: { x0: number; x1: number }) => pageImages.some((im) => im.y1 - im.y0 <= 3 * lineEm(l) &&
+    Math.min(im.y1, l.bottom) - Math.max(im.y0, l.top) > 0 && Math.min(im.x1, g.x1) - Math.max(im.x0, g.x0) > 0.5 * Math.min(im.x1 - im.x0, g.x1 - g.x0));
+  const blocked = lines.map((l, i) => wide[i].some((g) => holdsPicture(l, g)));
   const alignedGap = (i: number, g: { x0: number; x1: number }) => {
     let n = 0;
     for (let j = Math.max(0, i - 3); j <= Math.min(lines.length - 1, i + 3); j++) {
@@ -1567,12 +1575,21 @@ function markProseLines(lines: Line[], r: Region, edges: number[], ctx?: Ctx): v
     // 行首的编号（"(d)⇥(i)⇥The Purchase Price …" 的两个编号）后面是制表间距，不算词距
     const words = l.spans.slice(leadLabels(l)).filter((s) => !s.img && s.text.trim());
     if (words.length < 2) return false;
+    // 撑开的一行在一栏正文里：栏宽不到 15 个字宽的是表格的一格（招股书财务摘要表头 "RMB’000⇥RMB’000"，下一行 "(unaudited)"）
+    if (edge - words[0].x0 < 15 * em) return false;
     const gs = words.slice(1).map((s, k) => s.x0 - words[k].x1);
     const lo = Math.min(...gs);
     if (lo <= 0) return false;
     // 各处词距是同一个值的一倍或两三倍（连打两个空格）
     const mult = gs.map((g) => Math.round(g / lo));
     if (gs.some((g, k) => mult[k] > 3 || Math.abs(g - mult[k] * lo) > Math.max(1, 0.08 * g))) return false;
+    // 片段里自带的词距也该一样被撑开：一个片段里几个词按自然字距排着，片段之间却隔着一大截，是并排的两栏
+    // （招股书时间表 "… allocations to be⇥11:00 p.m. on Wednesday, 9 December"，左边事项、右边时间），不是撑开的一行
+    const sp = Math.min(...words.map((s) => s.spaceW ?? 0.25 * s.size));
+    if (lo > 3 * sp && words.some((s) => {
+      const k = s.text.trim().split(/\s+/).length - 1;
+      return k > 0 && s.natural !== undefined && (s.x1 - s.x0) - s.natural < 0.5 * k * (lo - sp);
+    })) return false;
     // 下一行的第一个词放不进来
     const hang = hangStart(l);
     if (n && !labelHead(n) && Math.abs(lineEm(n) - em) <= 0.15 * em && n.baseline > l.baseline && n.baseline - l.baseline <= 1.75 * em &&
@@ -1586,6 +1603,7 @@ function markProseLines(lines: Line[], r: Region, edges: number[], ctx?: Ctx): v
       Math.abs(lineEm(p) - em) <= 0.15 * em && l.baseline > p.baseline && l.baseline - p.baseline <= 1.75 * em && sameLeft(l, p);
   };
   lines.forEach((l, i) => {
+    if (blocked[i]) return;
     if (wide[i].length && stretchedWrap(i)) { proseLines.add(l); return; }
     if (!wide[i].length || aligned(i)) return;
     const gaps = gapsOf(l).map((g) => g.x1 - g.x0);
@@ -1595,8 +1613,13 @@ function markProseLines(lines: Line[], r: Region, edges: number[], ctx?: Ctx): v
     // 冒号后只有一处宽空隙的是填写栏（"International Application Number:⇥PCT/…"，值靠右排），仍是制表位
     const field = wide[i].length === 1 && l.spans.some((sp, k) => k > 0 && sp.x0 - l.spans[k - 1].x1 > limit(l) && /[:：]\s*$/.test(l.spans[k - 1].text));
     if (ocrLayer && max <= 4 * em && !field) { proseLines.add(l); return; }
-    if (body[i] && gaps.length >= 3 && max <= 3.5 * em) { proseLines.add(l); return; }
-    if (i > 0 && body[i - 1] && continues(lines[i - 1], l) && gaps.length >= 2 && max <= 2.5 * em) { proseLines.add(l); return; }
+    // 两端对齐把一行的每处词距拉得一样宽（连打两个空格的地方宽一倍）；宽窄差两倍以上的是表格一行里的栏间距
+    // （"Registration⇥Classes Registration Renewal"、"Customer⇥28/04/2025 4,640 No⇥Rolling"，2026-12-16 LTB-01 附表）。
+    // 识别文字层的词距按识别框算，本来就参差，不看这一条
+    const lo = Math.min(...gaps.filter((g) => g > 0));
+    const even = ocrLayer || max <= 2.2 * lo;
+    if (even && body[i] && gaps.length >= 3 && max <= 3.5 * em) { proseLines.add(l); return; }
+    if (even && i > 0 && body[i - 1] && continues(lines[i - 1], l) && gaps.length >= 2 && max <= 2.5 * em) { proseLines.add(l); return; }
     const pos = gaps.filter((g) => g > 0).sort((a, b) => a - b);
     const med = pos.length ? pos[Math.floor(pos.length / 2)] : 0;
     const words = l.spans.slice(labelLead(l) ? 1 : 0).filter((s) => !s.img && s.text.trim());
@@ -1794,6 +1817,13 @@ const plainFmt = (f: Omit<Run, "text" | "tab">): Omit<Run, "text" | "tab"> => { 
  * 28 处被写成下标——INID 代码 "(51)""(22)"、日期 "2016年8月23日" 的数字、门牌号（2026-11-28 WO2017038541A1）
  */
 let ocrLayer = false;
+/**
+ * 当前排的这一页按页面坐标定位的图片，以及逐页保留排版下垫在文字下面的扫描图上剩下的墨迹块（没认出的字）：
+ * markProseLines 里放着它们的空隙不是词距
+ */
+/** 当前排的这一页是逐页保留排版下的扫描表单页（见 markProseLines） */
+let formScanPage = false;
+let pageImages: Array<{ x0: number; y0: number; x1: number; y1: number }> = [];
 
 function spanFormat(s: Span, lineSize: number, lineBaseline: number): Omit<Run, "text" | "tab"> {
   let vertAlign: Run["vertAlign"];
@@ -3827,6 +3857,8 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
     const gutter = gutters[pi];
     // 文字层是扫描件的识别结果（字画在扫描图上）：字号、基线逐字抖动，上下标另按更严的条件判断（spanFormat）
     ocrLayer = !!pg.scan;
+    pageImages = [...pg.images, ...(!flow && pg.scan ? pg.scan.pieces : [])];
+    formScanPage = !flow && !!(pg.scan?.formWords || pg.scan?.formRules?.length);
     // 正文的上下界：之外（页眉页脚区域）的图形、图片属于页面装饰，以页面绝对坐标定位
     const inMarginZone = (y0: number, y1: number) => y1 <= bodyTop + 1 || y0 >= bodyBottom - 1;
 
