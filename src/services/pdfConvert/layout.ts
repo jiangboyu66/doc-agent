@@ -3300,7 +3300,7 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
   // 逐页保留排版只用表单页的做法（格线图垫底、每行文字按原位置一个文本框）：原来表单页的字按普通段落排在整页扫描图上，
   // 左右并排的两栏说明交错成行、行距撑开，页底的"Name and mailing address of the ISA""Form PCT/ISA/210"被挤到下一页
   // （2026-12-16 WO2017038541A1 英文检索报告，100 页变 101 页）。其他扫描页照旧整页垫底、文字按段落排
-  const scanPlan = flow ? planScanPages(pages) : new Map([...planScanPages(pages)].filter(([, p]) => p.form));
+  const scanPlan = planScanPages(pages);
 
   // 关系图 / 流程图页（diagram.ts）：图形按原样写成 Word 图形，文字放进原位文本框，不参与下面的分栏、表格、正文识别。
   // 多页重复出现在页顶 / 页底同一高度的行（页眉页脚）不放进文本框，照常按页眉页脚处理

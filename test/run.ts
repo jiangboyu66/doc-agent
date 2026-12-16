@@ -1866,12 +1866,14 @@ await test("文字替换式扫描件（scan-text.pdf，WIPO 专利小册子的�
   assert(/格里 2 处没被识别成文字的词从格线图里取出/.test(notes), `应说明表单格里取出的词：${notes}`);
   assert(/第 4 页没有文字层/.test(notes), "应说明哪些页是整页附图");
   assert(/第 5 页是没有做过文字识别的扫描页/.test(notes), "应说明哪些页的文字没有转成正文");
-  // 逐行一致模式不重排文字，整页图照旧垫在文字下面；没有文字层的页同样要归类、标出
+  // 逐行一致模式与可编辑排版一样拆开整页图（2026-12-16 WO2017038541A1 首页 "(57) Abstract: [Th]e present"）：原来整页扫描图垫在
+  // 识别文字下面，Word 里文字与图上没认出的字（"Th"）对不齐，"Th" 压在 "e present" 上方；现在没认出的字作为小图片插回那一行，
+  // 只有表单页的格线图垫底。没有文字层的页同样要归类、标出
   const exact = await read("exact");
   eq(exact.report.textCoverage, 1, "exact：文字完整性");
-  // 表单页（第 6 页）与可编辑排版一样按表单处理（格线图垫底、文字放进原位文本框），归为文字页（2026-12-16）
-  eq(JSON.stringify(exact.report.scanPages), JSON.stringify({ text: [6], picture: [4], unread: [5] }), "exact：各页的归类");
-  eq((exact.xml.match(/behindDoc="1"/g) ?? []).length, 4, "exact：有文字的 4 页仍以整页图衬底");
+  eq(JSON.stringify(exact.report.scanPages), JSON.stringify({ text: [1, 2, 3, 6], picture: [4], unread: [5] }), "exact：各页的归类");
+  eq((exact.xml.match(/behindDoc="1"/g) ?? []).length, 1, "exact：只有表单页垫底");
+  assert(exact.paras.some((t) => /document number\s*\[IMG\]\s*of the series/.test(t)), "exact：句中的字留在原行");
   eq((exact.xml.match(/name="pdf2word-page 5"/g) ?? []).length, 1, "exact：没读出来的页也标出");
   // 没有画布时结果相同（表单页不再靠渲染）
   const prev = process.env.PDF_RASTER;
@@ -3668,13 +3670,13 @@ await test("识别文字层的逐页保留排版（scan-ocr-patent.pdf，2026-12
     const t = new ZipPackage(data).readText("word/document.xml").replace(/<w:tab\/>/g, "\t").replace(/<[^>]+>/g, "");
     assert(t.includes("therefor,inventions, discoveries, improvements, concepts,"), "两端对齐撑开的正文行（split-clauses.pdf）在逐页保留排版里也用空格");
   }
-  // 扫描图上没认出的字（"document number ▣ of the series"，字留在垫底的扫描图上）：这处空隙仍是制表符，后面的字不往前挪去压住它；
+  // 扫描图上没认出的字（"document number ▣ of the series"）：作为小图片插回那一行，前后用空格，不再是制表符；
   // 表单页与可编辑排版一样：格线图垫底，每行文字一个原位文本框，格里没认出的词作为小图片放回那一行
   {
     const { data } = await pdfToDocx(await fixture("scan-text.pdf"), { mode: "exact" });
     const xml = new ZipPackage(data).readText("word/document.xml");
     const t = xml.replace(/<wp:inline[\s\S]*?<\/wp:inline>/g, "[IMG]").replace(/<w:tab\/>/g, "\t").replace(/<[^>]+>/g, "");
-    assert(t.includes("document number\tof the series"), "扫描图上留着字的空隙仍是制表符");
+    assert(/document number ?\[IMG\] ?of the series/.test(t), "扫描图上没认出的字插回原行");
     eq((xml.match(/name="pdf2word-form 6"/g) ?? []).length, 1, "逐页保留排版的表单页也是格线图垫底");
     const boxes = (xml.match(/<w:txbxContent>[\s\S]*?<\/w:txbxContent>/g) ?? []).map((b) => b.replace(/<wp:inline[\s\S]*?<\/wp:inline>/g, "[IMG]").replace(/<[^>]+>/g, ""));
     assert(boxes.some((b) => /listed in the\s*\[IMG\]\s*to it/.test(b)), "表单格里没认出的词作为小图片留在那一行的文本框里");
