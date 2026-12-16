@@ -202,8 +202,8 @@ export function Workspace({ id, runtime, onBack, onOpen }: { id: string; runtime
                   <span>原格式，未修改部分逐字节保真</span>
                 </a>
                 <a href={api.documentUrl(id, { original: true, download: true })} download onClick={() => setMenu(false)}>
-                  <b>原始文件{legacyDoc ? "（.doc）" : ""}</b>
-                  <span>{legacyDoc ? "上传的 Word 97-2003 文件，从未被修改" : "上传时的文件，从未被修改"}</span>
+                  <b>原始文件{meta.sourceExt ? `（.${meta.sourceExt}）` : ""}</b>
+                  <span>{legacyDoc ? "上传的 Word 97-2003 文件，从未被修改" : meta.sourceExt ? "转换为 Word 之前上传的文件，从未被修改" : "上传时的文件，从未被修改"}</span>
                 </a>
                 {exportTargets.map((f) => (
                   <button key={f} onClick={() => doExport(f)} disabled={!!exporting}>

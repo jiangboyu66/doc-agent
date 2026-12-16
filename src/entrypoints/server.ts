@@ -184,6 +184,8 @@ app.post("/api/sessions/:id/rollback", wrap(async (req, res) => {
 const MIME: Record<string, string> = {
   docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   doc: "application/msword", dot: "application/msword",
+  png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation", ppt: "application/vnd.ms-powerpoint",
   md: "text/markdown; charset=utf-8", html: "text/html; charset=utf-8", pdf: "application/pdf",
 };
 

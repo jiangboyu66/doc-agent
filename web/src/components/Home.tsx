@@ -2,6 +2,21 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type { RuntimeInfo, SessionMeta } from "../types";
 
+/** 可以上传的文件类型（与后端 detectFormat / uploadKind 一致） */
+const ACCEPT = [
+  ".docx", ".doc", ".dot", ".dotx", ".docm",
+  ".pptx", ".pptm", ".ppsx", ".ppt", ".pps",
+  ".pdf", ".md", ".markdown", ".txt", ".html", ".htm", ".xhtml",
+  ".png", ".jpg", ".jpeg", "image/png", "image/jpeg",
+].join(",");
+
+function uploadingText(name: string): string {
+  if (/\.(doc|dot)$/i.test(name)) return "正在把 .doc 转换为 Word（.docx）…";
+  if (/\.(pptx|pptm|ppsx|ppt|pps)$/i.test(name)) return "正在把演示文稿转换为 Word（.docx）…";
+  if (/\.(png|jpe?g)$/i.test(name)) return "正在把图片放进 Word 文档…";
+  return "正在打开…";
+}
+
 const FORMAT_LABEL: Record<string, string> = { docx: "Word", markdown: "Markdown", html: "HTML", pdf: "PDF" };
 
 export function Home({ runtime, onOpen }: { runtime: RuntimeInfo | null; onOpen: (id: string) => void }) {
@@ -17,7 +32,7 @@ export function Home({ runtime, onOpen }: { runtime: RuntimeInfo | null; onOpen:
   const upload = async (file: File | undefined) => {
     if (!file) return;
     setErr("");
-    setUploading(/\.(doc|dot)$/i.test(file.name) ? "正在把 .doc 转换为 Word（.docx）…" : "正在打开…");
+    setUploading(uploadingText(file.name));
     try {
       const r = await api.upload(file);
       onOpen(r.meta.id);
@@ -53,10 +68,10 @@ export function Home({ runtime, onOpen }: { runtime: RuntimeInfo | null; onOpen:
         onDragLeave={() => setDrag(false)}
         onDrop={(e) => { e.preventDefault(); setDrag(false); upload(e.dataTransfer.files[0]); }}
       >
-        <input ref={input} type="file" hidden accept=".docx,.doc,.dot,.dotx,.docm,.md,.markdown,.txt,.html,.htm,.pdf" onChange={(e) => upload(e.target.files?.[0])} />
+        <input ref={input} type="file" hidden accept={ACCEPT} onChange={(e) => upload(e.target.files?.[0])} />
         <div className="drop-icon" aria-hidden>⬆</div>
         <div className="drop-title">{uploading || "拖入文档，或点击选择文件"}</div>
-        <div className="muted small">Word（.docx / .doc）· Markdown · HTML · PDF</div>
+        <div className="muted small">Word（.docx / .doc）· PowerPoint（.pptx / .ppt）· PDF · Markdown · TXT · HTML · 图片（.png / .jpg）</div>
       </div>
       {err && <div className="notice error">{err}</div>}
 

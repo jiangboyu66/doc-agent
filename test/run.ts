@@ -4112,6 +4112,119 @@ await test("信函末尾的 \"Yours faithfully,\"（letter-close-columns.pdf，2
   assert(left >= 0 && right > left, `对照页仍按栏读：${show}`);
 });
 
+// ---------------------------------------------------------------------------
+console.log("\n上传时转换：图片、PowerPoint、纯文本");
+// ---------------------------------------------------------------------------
+
+const uploadDefaults = { mode: "default" as const, trackChanges: false, author: "测试" };
+const paraTexts = (buf: Buffer) => [...docXml(buf).matchAll(/<w:p[ >][\s\S]*?<\/w:p>/g)].map((m) => ({
+  style: /<w:pStyle w:val="(\w+)"/.exec(m[0])?.[1] ?? "", ilvl: /<w:ilvl w:val="(\d)"/.exec(m[0])?.[1],
+  text: [...m[0].matchAll(/<w:t[^>]*>([^<]*)<\/w:t>/g)].map((t) => t[1]).join(""), image: m[0].includes("<w:drawing>"),
+}));
+
+await test("uploadKind：png / jpg / jpeg / pptx / ppt 上传时转换，其他类型不转换", async () => {
+  const { uploadKind } = await import("../src/services/uploadConvert/index.js");
+  eq(uploadKind("a.PNG"), "image", "png"); eq(uploadKind("a.jpg"), "image", "jpg"); eq(uploadKind("a.jpeg"), "image", "jpeg");
+  eq(uploadKind("a.pptx"), "pptx", "pptx"); eq(uploadKind("a.ppt"), "ppt", "ppt");
+  for (const f of ["a.docx", "a.md", "a.txt", "a.html", "a.pdf", "a.doc"]) eq(uploadKind(f), null, f);
+});
+
+for (const [name, w, h, ext] of [["photo.png", 640, 400, "png"], ["photo.jpg", 300, 900, "jpeg"]] as const) {
+  await test(`图片上传（${name}）：转换为嵌入原图的 Word 会话，原图字节不变、可下载原件，横竖向按图片比例`, async () => {
+    const img = await fixture(name);
+    const s = await Session.create(img, name, uploadDefaults);
+    eq(s.meta.format, "docx", "格式");
+    eq(s.meta.filename, "photo.docx", "文件名");
+    eq(s.meta.sourceExt, name.split(".")[1], "原件扩展名");
+    assert(s.meta.versions[0].label.startsWith("由图片转换"), `版本说明：${s.meta.versions[0].label}`);
+    const up = await s.uploaded();
+    assert(up.data.equals(img) && up.filename === name, "原件原样保存");
+    const pkg = new ZipPackage(s.current());
+    const media = pkg.names().filter((n) => n.startsWith("word/media/"));
+    eq(media.length, 1, "一张图片");
+    assert(pkg.read(media[0]).equals(img), "图片不重新压缩");
+    assert(pkg.readText("[Content_Types].xml").includes(`Extension="${ext}"`), "内容类型登记图片扩展名");
+    const xml = docXml(s.current());
+    eq(xml.includes('w:orient="landscape"'), w > h, "页面方向");
+    const cx = Number(/<wp:extent cx="(\d+)" cy="(\d+)"/.exec(xml)?.[1]), cy = Number(/<wp:extent cx="(\d+)" cy="(\d+)"/.exec(xml)?.[2]);
+    assert(Math.abs(cx / cy - w / h) < 0.01, `保持宽高比：${cx}/${cy}`);
+    assert(cy <= (w > h ? 595.3 : 841.9) * 12700, "不超出页面");
+    assert(s.meta.origin?.report.includes(`${w}×${h}`), `转换报告：${s.meta.origin?.report}`);
+  });
+}
+
+await test("图片上传：内容不是 PNG / JPEG 时给出明确的错误", async () => {
+  let msg = "";
+  try { await Session.create(Buffer.from("not an image at all"), "坏图.png", uploadDefaults); } catch (e: any) { msg = e.message; }
+  assert(/不是 PNG \/ JPEG/.test(msg), `错误信息：${msg}`);
+});
+
+await test(".pptx 上传：每张幻灯片标题 → 标题 1 并分页，项目符号与级别、加粗 / 颜色、表格、图片、备注、隐藏幻灯片都转换", async () => {
+  const pptx = await fixture("slides.pptx");
+  const s = await Session.create(pptx, "汇报.pptx", uploadDefaults);
+  eq(s.meta.format, "docx", "格式");
+  eq(s.meta.filename, "汇报.docx", "文件名");
+  assert((await s.uploaded()).data.equals(pptx), "原件原样保存");
+  const data = s.current();
+  const pkg = new ZipPackage(data);
+  for (const n of pkg.names().filter((x) => /\.(xml|rels)$/.test(x))) {
+    const bad = wellFormed(pkg.readText(n));
+    assert(!bad, `${n} 不是良构的 XML：${bad}`);
+  }
+  const ps = paraTexts(data);
+  const show = JSON.stringify(ps.map((p) => `${p.style}${p.ilvl ?? ""}:${p.text}`));
+  eq(ps.filter((p) => p.style === "Heading1").map((p) => p.text).join("|"), "季度研究汇报|主要进展|实验结果|备用材料（隐藏的幻灯片）", "标题");
+  eq(count(docXml(data), "<w:pageBreakBefore/>"), 3, "第 2 张起分页");
+  const at = (t: string) => ps.find((p) => p.text === t);
+  eq(at("完成数据采集")?.ilvl, "0", `一级项目符号：${show}`);
+  eq(at("共 1200 份样本")?.ilvl, "1", `二级项目符号：${show}`);
+  eq(at("课题组 · 2026 年第四季度")?.ilvl, undefined, `副标题不是列表：${show}`);
+  assert(/<w:b\/><w:bCs\/><w:color w:val="C00000"\/>[\s\S]{0,80}92%/.test(docXml(data)), "加粗红色的 92%");
+  assert(at("备注：这里强调样本量足够。"), `演讲者备注：${show}`);
+  assert(at("注：精度为五次实验的平均值。"), `文本框：${show}`);
+  eq(count(docXml(data), "<w:tbl>"), 1, "表格");
+  for (const t of ["方法", "精度", "基线", "85%", "本文"]) assert(at(t), `表格单元格 ${t}`);
+  eq(ps.filter((p) => p.image).length, 1, "图片");
+  eq(s.meta.origin?.coverage, 1, "文字完整");
+  assert(pkg.readText("word/numbering.xml").includes('w:numFmt w:val="bullet"'), "项目符号是 Word 编号");
+  // 转换结果可以直接编辑
+  assert(s.doc.summary().headings.length === 4, "可按 Word 文档读取");
+});
+
+await test(".ppt（PowerPoint 97-2003）内置引擎：按幻灯片顺序取出标题、正文、表格文字、文本框和备注，标出隐藏的幻灯片", async () => {
+  const { pptToDocxBuiltin } = await import("../src/services/uploadConvert/ppt.js");
+  const r = pptToDocxBuiltin(await fixture("slides.ppt"), "slides.ppt");
+  eq(r.engine, "builtin", "引擎");
+  const ps = paraTexts(r.data);
+  const show = JSON.stringify(ps.map((p) => `${p.style}:${p.text}`));
+  eq(ps.filter((p) => p.style === "Heading1").map((p) => p.text).join("|"), "季度研究汇报|主要进展|实验结果|备用材料（隐藏的幻灯片）", `标题：${show}`);
+  const texts = ps.map((p) => p.text);
+  const order = ["课题组 · 2026 年第四季度", "完成数据采集", "共 1200 份样本", "模型精度提升到 92%", "备注：这里强调样本量足够。", "方法", "92%", "注：精度为五次实验的平均值。", "不在会上展示"].map((t) => texts.indexOf(t));
+  assert(order.every((i, k) => i >= 0 && (k === 0 || i > order[k - 1])), `文字齐全、顺序正确：${show}`);
+  assert(!texts.some((t) => /Click to edit|\*$/.test(t)), `不带母版占位文字：${show}`);
+  eq(r.coverage, 1, "文字完整");
+});
+
+await test(".ppt 上传（自动选择引擎）：会话为 Word，原件可下载", async () => {
+  const ppt = await fixture("slides.ppt");
+  const s = await Session.create(ppt, "旧汇报.ppt", uploadDefaults);
+  eq(s.meta.format, "docx", "格式");
+  eq(s.meta.sourceExt, "ppt", "原件扩展名");
+  assert((await s.uploaded()).data.equals(ppt), "原件原样保存");
+  assert(docText(s.current()).includes("模型精度提升到 92%"), "正文");
+  assert(s.meta.versions[0].label.includes("PowerPoint 97-2003"), `版本说明：${s.meta.versions[0].label}`);
+});
+
+await test(".txt / .md / .html 上传：直接打开编辑（不转换）", async () => {
+  for (const [name, fmt] of [["说明.txt", "markdown"], ["说明.md", "markdown"], ["说明.html", "html"]] as const) {
+    const body = fmt === "html" ? "<html><body><p>第一段文字。</p></body></html>" : "第一段文字。\n\n第二段文字。\n";
+    const s = await Session.create(Buffer.from(body), name, uploadDefaults);
+    eq(s.meta.format, fmt, name);
+    eq(s.meta.sourceExt, undefined, `${name} 不转换`);
+    assert(s.current().equals(Buffer.from(body)), `${name} 原样保存`);
+  }
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);
 if (failed.length) {

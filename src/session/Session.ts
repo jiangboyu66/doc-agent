@@ -14,6 +14,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { nanoid } from "nanoid";
 import { loadDocument, detectFormat, isLegacyWord, type DocumentAdapter, type DocFormat } from "../documents/index.js";
+import { convertUpload, uploadKind, UPLOAD_LABEL } from "../services/uploadConvert/index.js";
 import type { ApiMessage } from "../services/api/deepseek.js";
 import type { TodoItem } from "../bridge/protocol.js";
 import type { PermissionMode } from "../config/settings.js";
@@ -55,7 +56,7 @@ export interface SessionMeta {
   /** 会话最初上传的格式与文件名（在会话内把 PDF 转换为 Word 后，用于下载原始文件、读取旧版本） */
   sourceFormat?: DocFormat;
   sourceFile?: string;
-  /** 上传时就转换了格式（旧版 .doc → .docx）：用户上传的原件扩展名（保存为 upload.<ext>），文件名在 sourceFile */
+  /** 上传时就转换了格式（旧版 .doc、图片、PowerPoint → .docx）：用户上传的原件扩展名（保存为 upload.<ext>），文件名在 sourceFile */
   sourceExt?: string;
   /** 用户上传的素材（图片）文件名 */
   assets?: string[];
@@ -82,11 +83,17 @@ export class Session {
 
   static async create(buf: Buffer, filename: string, defaults: { mode: PermissionMode; trackChanges: boolean; author: string }): Promise<Session> {
     // 旧版 Word（.doc）：先转换为 .docx，之后与普通 Word 文档完全一样地编辑；上传的 .doc 原样保存，可随时下载
-    let upload: { data: Buffer; filename: string; ext: string; origin: Omit<NonNullable<SessionMeta["origin"]>, "fromSession"> } | undefined;
+    let upload: { data: Buffer; filename: string; ext: string; label?: string; origin: Omit<NonNullable<SessionMeta["origin"]>, "fromSession"> } | undefined;
     if (isLegacyWord(filename)) {
       const { convertUploadedDoc } = await import("../services/docConvert/index.js");
       const r = await convertUploadedDoc(buf, filename);
       upload = { data: buf, filename, ext: filename.slice(filename.lastIndexOf(".") + 1).toLowerCase(), origin: { fromFile: filename, engine: r.engine, report: r.report, coverage: r.coverage } };
+      buf = r.data;
+      filename = r.filename;
+    } else if (uploadKind(filename)) {
+      // 图片、PowerPoint：同样先转换为 .docx，原件原样保存
+      const r = await convertUpload(buf, filename);
+      upload = { data: buf, filename, ext: filename.slice(filename.lastIndexOf(".") + 1).toLowerCase(), label: UPLOAD_LABEL[r.kind], origin: { fromFile: filename, engine: r.engine, report: r.report, coverage: r.coverage } };
       buf = r.data;
       filename = r.filename;
     }
@@ -100,7 +107,7 @@ export class Session {
       id, filename, format, createdAt: Date.now(), updatedAt: Date.now(),
       mode: defaults.mode, trackChanges: format === "docx" ? defaults.trackChanges : false, author: defaults.author,
       todos: [], cost: emptyCost(), sessionRules: [],
-      versions: [{ v: 0, label: upload ? `由 Word 97-2003 格式转换（${upload.filename}）` : "原始文件", at: Date.now(), changedRefs: [] }],
+      versions: [{ v: 0, label: upload ? `${upload.label ?? "由 Word 97-2003 格式转换"}（${upload.filename}）` : "原始文件", at: Date.now(), changedRefs: [] }],
       currentVersion: 0, hasRead: false,
     };
     if (upload) {

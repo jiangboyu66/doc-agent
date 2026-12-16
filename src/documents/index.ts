@@ -17,7 +17,7 @@ export function detectFormat(filename: string): DocFormat {
   if (ext === ".html" || ext === ".htm" || ext === ".xhtml") return "html";
   if (ext === ".md" || ext === ".markdown" || ext === ".txt") return "markdown";
   if (ext === ".doc" || ext === ".dot") throw new DocError("旧版 .doc 需要先转换为 .docx 才能编辑（上传时会自动转换）。", "unsupported");
-  throw new DocError(`不支持的文件类型：${ext || "(无扩展名)"}。支持 .docx / .doc / .md / .html / .pdf`, "unsupported");
+  throw new DocError(`不支持的文件类型：${ext || "(无扩展名)"}。支持 .docx / .doc / .md / .txt / .html / .pdf / .pptx / .ppt / .png / .jpg`, "unsupported");
 }
 
 export async function loadDocument(buf: Buffer, format: DocFormat): Promise<DocumentAdapter> {
