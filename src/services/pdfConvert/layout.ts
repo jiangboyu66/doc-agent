@@ -1494,7 +1494,9 @@ const proseLines = new WeakSet<Line>();
 const formBoxLines = new WeakSet<Line>();
 
 function markProseLines(lines: Line[], r: Region, edges: number[], ctx?: Ctx): void {
-  if (ctx?.mode !== "flow" || !lines.length) return;
+  // 逐页保留排版也认识别文字层（扫描件）的正文行：两端对齐撑开的词距、没认出的字留下的空隙按制表符写出，Word 里一行
+  // 中间空出一大截（2026-12-16 WO2017038541A1 首页 (84)(57)）。逐页保留排版每行以换行结束、两端对齐，写成空格同样撑满
+  if ((ctx?.mode !== "flow" && !ocrLayer) || !lines.length) return;
   const limit = (l: Line) => Math.max(1.2 * l.size, 12);
   const gapsOf = (l: Line) => {
     const out: Array<{ x0: number; x1: number }> = [];

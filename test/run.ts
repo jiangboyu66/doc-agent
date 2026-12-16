@@ -3651,6 +3651,18 @@ await test("识别文字层上的日文专利（scan-ocr-patent.pdf，2026-12-04
   one("[請求項4]", "請求項3に記載の映像処理装置。");
 });
 
+await test("识别文字层的逐页保留排版（scan-ocr-patent.pdf，2026-12-16 WO2017038541A1 首页 (84)(57) 一行里一大截空白）：两端对齐撑开的识别文字行，词距、没认出的字留下的空隙不当成制表符，只有段落号后面一个制表符", async () => {
+  const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
+  const { data, report } = await pdfToDocx(await fixture("scan-ocr-patent.pdf"), { mode: "exact" });
+  eq(report.textCoverage, 1, `文字完整性，缺失：${report.missing}`);
+  const xml = new ZipPackage(data).readText("word/document.xml");
+  const paras = (xml.match(/<w:p [^>]*>[\s\S]*?<\/w:p>/g) ?? []).map((p) => p.replace(/<w:tab\/>/g, "\t").replace(/<[^>]+>/g, "")).filter((t) => t.trim());
+  const bad = paras.filter((t) => /\t/.test(t.replace(/^\s*\[[^\]]+\]\t/, "")));
+  eq(bad.length, 0, `段落号以外不应有制表符：${bad.map((t) => t.slice(0, 40)).join(" / ")}`);
+  const ref = paras.find((t) => t.includes("Szeliski"));
+  assert(ref && /Richard Szeliski, Photo tourism/.test(ref), `引用文献的英文词用空格隔开：${ref?.slice(0, 80)}`);
+});
+
 await test("水印（watermark-confidential.pdf，2026-12-04 会话 c33c9324 SONGS 保密协议）：每页同一位置、浅灰半透明、以字形轮廓画出的斜放 CONFIDENTIAL 写进页眉，衬在文字下方、按页面绝对坐标，每页都有；压在正文上的页不再当零散图形丢掉，字少的末页不再连同下面的文件编号渲染成正文里的图片", async () => {
   const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
   const { data, report } = await pdfToDocx(await fixture("watermark-confidential.pdf"), { mode: "flow" });
