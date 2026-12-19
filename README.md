@@ -5,6 +5,7 @@ PowerPoint（.pptx / .ppt）和图片（.png / .jpg / .jpeg）上传时自动转
 
 - **演示文稿**：每张幻灯片的标题成为“标题 1”并从新的一页开始，正文的项目符号与缩进级别、加粗 / 斜体 / 颜色、表格、图片、演讲者备注都保留；隐藏的幻灯片会标注出来。图表、SmartArt、动画不转换（转换报告里列出）。.ppt 在装有 LibreOffice 时先另存为 .pptx 再转换，否则由内置引擎只取文字（`PPT_ENGINE=builtin|libreoffice` 可固定引擎）。
 - **图片**：原图不重新压缩，嵌入一页 Word（横向图片用横向页面），之后可在前后补充文字、图注。图片里的文字不会被识别。
+  扫描件、拍照的文件页要按版面拆块时，用下面的 `pdf2word` 命令行（1.5.0 起直接接受 .png / .jpg）。
 
 转换前上传的原件原样保存，“下载 / 导出 → 原始文件”得到的就是它。
 提供 Web 界面和命令行（CLI）两种用法，二者共用同一个引擎。
@@ -170,13 +171,14 @@ Markdown 和 HTML 采用同样的思路：直接在源文本上按位置拼接�
 
 输入 `/verify` 可以随时查看当前文档的保真报告。
 
-## pdf2word：PDF → Word 命令行发布包
+## pdf2word：PDF / 图片 → Word 命令行发布包
 
 内置引擎也打包成独立的命令行工具 `pdf2word`，供不引入 doc-agent 整套依赖的系统使用（例如 AltaLex 在沙箱里调用）：只需要 Node 20.16 或更高版本；不访问网络，不需要环境变量，不调用 Python / LibreOffice。
 
 ```
 node pdf2word/pdf2word.mjs --version
 node pdf2word/pdf2word.mjs convert in.pdf out.docx [--mode flow|exact] [--pages 1-20,25] [--max-pages N] [--scan-blocks]
+node pdf2word/pdf2word.mjs convert in.png out.docx --scan-blocks      # 1.5.0 起：PNG / JPEG 按一页扫描件转换
 ```
 
 **契约 v1**（入口 `cli/pdf2word.ts`；契约有任何变化，次版本号加一，调用方的适配器测试同步修改）：
@@ -190,8 +192,8 @@ node pdf2word/pdf2word.mjs convert in.pdf out.docx [--mode flow|exact] [--pages 
 | code | 含义 |
 | --- | --- |
 | `usage` | 参数错误，包括页码范围无法识别或不在这份 PDF 的页码内（退出码 64） |
-| `input_unreadable` | 读不到输入文件 |
-| `not_pdf` | 前 1024 字节里没有 `%PDF-` |
+| `input_unreadable` | 读不到输入文件；或输入是 PNG / JPEG 但图片已损坏、读不出尺寸 |
+| `not_pdf` | 前 1024 字节里没有 `%PDF-`，也不是 PNG / JPEG 图片 |
 | `encrypted` | PDF 有打开密码 |
 | `conversion_failed` | 引擎转换失败（例如 PDF 已损坏） |
 | `output_unwritable` | 写不了输出文件；写到一半失败时删掉写了一半的文件 |
@@ -204,6 +206,7 @@ node pdf2word/pdf2word.mjs convert in.pdf out.docx [--mode flow|exact] [--pages 
 - 不带 `@napi-rs/canvas`，相当于 `PDF_RASTER=0`：矢量图、公式区域按文字处理或不输出；PDF 里嵌入的位图（包括扫描件的整页图片）照常保留。
 - 判断有没有文字层看 `report.textTotal`（扫描件、文字转成曲线的 PDF 是 0 或很少），不能看 `textCoverage`：没有文字时它也是 1。
 - 没有文字层的扫描页（1.2.0）：转了 90° 放的附图转正；页面框与扫描图横竖互换的页按扫描图的大小和方向转（PDF 阅读器里这样的页显示不全）。`report.scanPages` 把页分成 `text`、`picture`（附图，整页成图）、`unread`（看得出是文字、没读出来）与 `unknown`（`unread` 里无法判断的）。
+- 图片输入（1.5.0）：按文件内容（不看扩展名）识别 PNG / JPEG，包成一页 PDF 后与扫描件 PDF 走同一条路，`scanPages`、`--scan-blocks`、图片名完全相同。JPEG 原样嵌入不重新压缩；PNG 没有透明度时保留位深和颜色（1 位黑白扫描图仍是 1 位），有透明度时合成到白底，支持隔行与 16 位；手机照片的 EXIF 方向先转正。页面大小：图片记录了分辨率（JFIF / pHYs）且算出的大小在 A6 到 A3 之间时用实际尺寸（150 dpi 的 A4 扫描图就是 A4），否则等比缩放到 A4（横向图用横向 A4）。成功的 JSON 多一个 `"input":"png"` 或 `"jpeg"`（PDF 输入不出现），`report.notes` 第一条写明像素尺寸与页面大小。
 - `--scan-blocks`（1.2.0，只用于 flow）：`unread` 里能拆开的页按栏、按段、按表格单元格分块（`report.scanPages.blocks`）。整页图换成抹掉了这些字的底图 `pdf2word-scan <页>`（附图、条码、表格线、附图框里的标注留着），每块一个原位文本框 `pdf2word-block <页>.<块>`，框里是这块的原图 `pdf2word-text <页>.<块>`；底图与各块的图拼回去与原扫描图逐像素一致。框的 `descr` 是一行 JSON：栏（`L` / `R` / `X`）、第几段版面、是否页眉页脚、行数、字号、行距、对齐，块号就是阅读顺序。调用方识别出文字后换掉框里的图，把一栏末尾没说完的段落接到下一栏、下一页开头的框里，翻译后文字落回原来的位置。
 
 **发布包** `pdf2word-<版本>.tgz`（约 2 MB，解压后约 3.9 MB、190 个文件），纯 JS，一个包同时适用于 x64 与 arm64：
