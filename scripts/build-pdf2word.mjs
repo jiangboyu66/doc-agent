@@ -33,7 +33,7 @@ import { fileURLToPath } from "node:url";
  * pdf2word 自己的版本号（与 doc-agent 的版本号无关）：主版本对应契约 v1；契约有任何变化，次版本号加一；
  * 只有引擎更新时修订号加一。发版标签为 pdf2word-v<版本>，CI 会核对标签与这里一致。
  */
-const VERSION = "1.4.25";
+const VERSION = "1.5.0";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const dist = path.join(root, "dist");
@@ -313,6 +313,19 @@ check("scan-turned.pdf --scan-blocks（没有文字层的扫描专利）：附�
   const d = spawnSync(process.execPath, ["--import", "tsx", path.join(root, "cli/pdf2word.ts"), "convert", path.join(fixtures, "scan-turned.pdf"), dev, "--mode", "flow", "--scan-blocks"], { cwd: root, encoding: "utf8", timeout: 180_000 });
   assert(d.status === 0 && documentXml(dev) === xml, "与开发环境的结果不一致");
   return `${boxes} 个文本框，${j.report.ms} ms`;
+});
+
+check("scan-page.png / scan-page-exif.jpg（1.5.0 图片输入）：input 标明格式，PNG 与 scan-turned.pdf 第 1 页逐字节相同，EXIF 转正的 JPEG 同样 15 块", () => {
+  const pdf = convert("scan-turned.pdf", ["--mode", "flow", "--scan-blocks", "--pages", "1"]);
+  const png = convert("scan-page.png", ["--mode", "flow", "--scan-blocks"]);
+  assert(png.r.status === 0 && png.j.ok && png.j.input === "png", `失败：${png.r.stdout}`);
+  assert(pdf.j.ok && pdf.j.input === undefined, "PDF 输入不带 input");
+  assert(documentXml(png.out) === documentXml(pdf.out), "PNG 与 PDF 扫描页的 document.xml 不一致");
+  const jpg = convert("scan-page-exif.jpg", ["--mode", "flow", "--scan-blocks"]);
+  assert(jpg.r.status === 0 && jpg.j.ok && jpg.j.input === "jpeg", `失败：${jpg.r.stdout}`);
+  const boxes = (documentXml(jpg.out).match(/name="pdf2word-block 1\.\d+" descr="/g) ?? []).length;
+  assert(boxes === 15 && /EXIF/.test(jpg.j.report.notes[0]), `JPEG：${boxes} 个文本框，${jpg.j.report.notes[0]}`);
+  return `${boxes} 个文本框`;
 });
 
 check("--pages 1：只转第 1 页，报告写明页码范围与总页数", () => {

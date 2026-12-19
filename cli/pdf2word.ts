@@ -5,6 +5,7 @@
  *
  *   node pdf2word.mjs --version
  *   node pdf2word.mjs convert <in.pdf> <out.docx> [--mode flow|exact] [--pages 1-20,25] [--max-pages N] [--scan-blocks]
+ *   node pdf2word.mjs convert <in.png|in.jpg> <out.docx> [同上的选项]   （1.5.0 起）
  *
  * 契约 v1（有任何变化，次版本号加一，调用方的适配器测试同步修改）：
  *   - stdout 恰好一行 JSON（UTF-8，以 \n 结尾），除此之外没有任何输出；告警、诊断一律写 stderr。
@@ -61,6 +62,11 @@
  *       放宽（不越过方框，到相邻标签只占一半空白），对齐方式照原文。职务、证据引用这类样式不同的行各成一段，折行的一句是一段。
  *       wps:cNvPr descr 是一行 JSON：{"diagram":true,"in":"node"|"free","align":"left"|"center"|"right","lines"}。
  *       文字底色（紧贴文字的填色矩形）写成字符底纹，跟着字走。
+ *   - 图片输入（1.5.0 起）：按文件内容（不看扩展名）识别 PNG / JPEG，包成一页 PDF 后按扫描页转换（见 src/services/pdfConvert/imagePdf.ts）：
+ *     JPEG 原样嵌入；PNG 无透明度时保留位深与颜色，有透明度时合成到白底；EXIF 方向转正；页面大小按图片记录的分辨率
+ *     （A6–A3 之间），否则等比缩放到 A4。成功时 JSON 多一个 "input":"png"|"jpeg"（PDF 输入不出现），report.notes 第一条
+ *     写明图片的像素尺寸与页面大小。scanPages、--scan-blocks、图片名与扫描件 PDF 完全相同。图片读不了时 code 为 input_unreadable；
+ *     既不是 PDF 也不是 PNG / JPEG 时仍是 not_pdf。
  *   - 水印（1.4.8 起，只用于 flow；没有时不出现，报告不变）：每页同一位置的浅色大图形（以轮廓画出的 CONFIDENTIAL、DRAFT 等）
  *     写进每一个页眉，是一个衬在文字下方（behindDoc）、以页面绝对坐标定位的 Word 组合，名为 pdf2word-watermark，descr 写明
  *     出现在原文哪几页；组合里是原样的自定义几何图形（颜色、透明度保留），没有文字、没有图片。调用方原样保留，不必翻译。
@@ -107,7 +113,7 @@ class CliError extends Error {
 const USAGE = [
   "用法：",
   "  pdf2word --version",
-  "  pdf2word convert <in.pdf> <out.docx> [--mode flow|exact] [--pages 1-20,25] [--max-pages N] [--scan-blocks]",
+  "  pdf2word convert <in.pdf|in.png|in.jpg> <out.docx> [--mode flow|exact] [--pages 1-20,25] [--max-pages N] [--scan-blocks]",
 ].join("\n");
 
 function writeStdout(text: string) {
@@ -172,7 +178,7 @@ function parseArgs(argv: string[]): Args {
       positional.push(a);
     }
   }
-  if (positional.length !== 2) throw new CliError("usage", "需要两个参数：<in.pdf> <out.docx>");
+  if (positional.length !== 2) throw new CliError("usage", "需要两个参数：<in.pdf|in.png|in.jpg> <out.docx>");
   [args.input, args.output] = positional;
   return args as Args;
 }
@@ -254,7 +260,25 @@ async function convert(args: Args) {
   } catch (e: any) {
     throw new CliError("input_unreadable", `无法读取输入文件（${e?.code ?? e?.message}）`);
   }
-  if (!buf.subarray(0, 1024).includes("%PDF-")) throw new CliError("not_pdf", "输入文件不是 PDF（前 1024 字节里没有 %PDF- 文件头）");
+  // 1.5.0：PNG / JPEG 先包成一页 PDF（见 imagePdf.ts），之后与扫描件 PDF 走同一条路
+  const { imageToPdf, sniffImage, ImageReadError } = await import("../src/services/pdfConvert/imagePdf.js");
+  const image = sniffImage(buf);
+  let imageNote: string | undefined;
+  if (image) {
+    try {
+      const im = imageToPdf(buf);
+      buf = im.pdf;
+      imageNote =
+        `输入是 ${image === "png" ? "PNG" : "JPEG"} 图片（${im.width}×${im.height} 像素），按一页扫描件转换` +
+        (im.fitted ? "，页面按图片比例缩放到 A4" : "，页面大小按图片记录的分辨率") +
+        (im.orientation !== 1 ? "，已按 EXIF 方向转正" : "") + "。";
+    } catch (e: any) {
+      if (e instanceof ImageReadError) throw new CliError("input_unreadable", `无法读取图片：${e.message}`);
+      throw e;
+    }
+  } else if (!buf.subarray(0, 1024).includes("%PDF-")) {
+    throw new CliError("not_pdf", "输入文件不是 PDF、PNG 或 JPEG（前 1024 字节里没有 %PDF- 文件头，也不是 PNG / JPEG 图片）");
+  }
 
   const { pdfToDocx } = await import("../src/services/pdfConvert/index.js");
   let result: Awaited<ReturnType<typeof pdfToDocx>>;
@@ -268,7 +292,8 @@ async function convert(args: Args) {
     throw new CliError("conversion_failed", String(e?.message ?? e).slice(0, 500));
   }
   writeOutput(args.output, result.data);
-  finish({ ok: true, mode: args.mode, bytes: result.data.length, report: result.report }, 0);
+  const report = imageNote ? { ...result.report, notes: [imageNote, ...(result.report.notes ?? [])] } : result.report;
+  finish({ ok: true, ...(image ? { input: image } : {}), mode: args.mode, bytes: result.data.length, report }, 0);
 }
 
 async function main(argv: string[]) {

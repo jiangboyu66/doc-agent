@@ -4161,6 +4161,104 @@ await test("图片上传：内容不是 PNG / JPEG 时给出明确的错误", as
   assert(/不是 PNG \/ JPEG/.test(msg), `错误信息：${msg}`);
 });
 
+// ---- pdf2word 1.5.0：PNG / JPEG 输入先包成一页 PDF（imagePdf.ts），再按扫描页转换 ----
+{
+  const { imageToPdf, sniffImage } = await import("../src/services/pdfConvert/imagePdf.js");
+  /** 包成的 PDF 里那张图的字典与解压后的像素 */
+  const pdfImage = (pdf: Buffer) => {
+    const s = pdf.toString("latin1");
+    const m = /\/Subtype \/Image ([^\n]*?)\/Length (\d+) >>\nstream\n/.exec(s)!;
+    const at = m.index + m[0].length;
+    const data = pdf.subarray(at, at + Number(m[2]));
+    return { dict: m[1], data, pixels: /FlateDecode/.test(m[1]) ? zlibSync.inflateSync(data) : data, mediaBox: /MediaBox \[([^\]]*)\]/.exec(s)![1], content: /cm \/Im0 Do/.test(s) ? /q ([^\n]*) cm/.exec(s)![1] : "" };
+  };
+  /** 最小的 PNG 编码器：每行依次用 0–4 五种过滤，覆盖去过滤的每个分支 */
+  const pngOf = (w: number, h: number, color: number, depth: number, rows: Buffer[], extra: Array<[string, Buffer]> = []) => {
+    const chunk = (type: string, data: Buffer) => {
+      const len = Buffer.alloc(4); len.writeUInt32BE(data.length);
+      const crc = Buffer.alloc(4); crc.writeUInt32BE(zlibSync.crc32(Buffer.concat([Buffer.from(type, "latin1"), data])) >>> 0);
+      return Buffer.concat([len, Buffer.from(type, "latin1"), data, crc]);
+    };
+    const ch = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }[color]!;
+    const bpp = Math.max(1, (ch * depth) >> 3);
+    const filtered: Buffer[] = [];
+    rows.forEach((row, y) => {
+      const ft = y % 5, prev = y ? rows[y - 1] : Buffer.alloc(row.length), out = Buffer.alloc(row.length + 1);
+      out[0] = ft;
+      for (let x = 0; x < row.length; x++) {
+        const a = x >= bpp ? row[x - bpp] : 0, b = prev[x], c = x >= bpp ? prev[x - bpp] : 0;
+        const p = a + b - c, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+        const pred = [0, a, b, (a + b) >> 1, pa <= pb && pa <= pc ? a : pb <= pc ? b : c][ft];
+        out[x + 1] = (row[x] - pred) & 0xff;
+      }
+      filtered.push(out);
+    });
+    const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = depth; ihdr[9] = color;
+    return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk("IHDR", ihdr), ...extra.map(([t, d]) => chunk(t, d)), chunk("IDAT", zlibSync.deflateSync(Buffer.concat(filtered))), chunk("IEND", Buffer.alloc(0))]);
+  };
+
+  await test("图片转 PDF：按内容识别 PNG / JPEG；JPEG 原样嵌入", async () => {
+    eq(sniffImage(await fixture("photo.png")), "png", "png");
+    eq(sniffImage(await fixture("photo.jpg")), "jpeg", "jpeg");
+    eq(sniffImage(Buffer.from("%PDF-1.4")), null, "pdf 不是图片");
+    const jpg = await fixture("photo.jpg");
+    const r = imageToPdf(jpg);
+    const im = pdfImage(r.pdf);
+    assert(im.data.equals(jpg) && /DCTDecode/.test(im.dict), "JPEG 不重新压缩");
+    assert(r.fitted && r.width === 300 && r.height === 900, `尺寸：${r.width}×${r.height}`);
+    const [, , W, H] = im.mediaBox.split(" ").map(Number);
+    assert(Math.abs(H - 841.89) < 0.01 && Math.abs(W / H - 300 / 900) < 0.001, `没有分辨率时缩放到 A4：${im.mediaBox}`);
+  });
+
+  await test("图片转 PDF：PNG 五种行过滤、RGBA 合成白底、调色板 + tRNS、1 位黑白保留位深", async () => {
+    const w = 7, h = 11;
+    // RGBA 8 位：合成到白底
+    const rgba = Array.from({ length: h }, (_, y) => Buffer.from(Array.from({ length: w * 4 }, (_, i) => (i % 4 === 3 ? (y * 23 + i) & 0xff : (y * 37 + i * 11) & 0xff))));
+    let im = pdfImage(imageToPdf(pngOf(w, h, 6, 8, rgba)).pdf);
+    assert(/DeviceRGB \/BitsPerComponent 8/.test(im.dict), im.dict);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) for (let k = 0; k < 3; k++) {
+      const v = rgba[y][x * 4 + k], a = rgba[y][x * 4 + 3];
+      eq(im.pixels[(y * w + x) * 3 + k], Math.round((v * a + 255 * (255 - a)) / 255), `RGBA (${x},${y}) 分量 ${k}`);
+    }
+    // 调色板 4 位，第 1 色透明：透明处变白，其余照调色板
+    const pal = Buffer.from([10, 20, 30, 200, 0, 0, 0, 0, 255, 90, 90, 90]);
+    const idx = Array.from({ length: h }, (_, y) => Array.from({ length: w }, (_, x) => (x + y) % 4));
+    const packed = idx.map((r) => { const b = Buffer.alloc(Math.ceil(w / 2)); r.forEach((v, x) => (b[x >> 1] |= v << (x & 1 ? 0 : 4))); return b; });
+    im = pdfImage(imageToPdf(pngOf(w, h, 3, 4, packed, [["PLTE", pal], ["tRNS", Buffer.from([255, 0])]])).pdf);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const i = idx[y][x], want = i === 1 ? [255, 255, 255] : [...pal.subarray(i * 3, i * 3 + 3)];
+      eq([...im.pixels.subarray((y * w + x) * 3, (y * w + x) * 3 + 3)].join(), want.join(), `调色板 (${x},${y})`);
+    }
+    // 1 位黑白、不透明：扫描行原样，仍是 1 位
+    const bits = Array.from({ length: h }, (_, y) => Buffer.from([(0xa5 * (y + 1)) & 0xfe]));
+    im = pdfImage(imageToPdf(pngOf(w, h, 0, 1, bits)).pdf);
+    assert(/DeviceGray \/BitsPerComponent 1/.test(im.dict), im.dict);
+    assert(im.pixels.equals(Buffer.concat(bits)), "1 位扫描行原样");
+  });
+
+  await test("图片转 PDF：Adam7 隔行与不隔行解出相同的像素（16 位 RGBA、2 位灰度）", async () => {
+    for (const kind of ["rgba", "gray2"]) {
+      const a = pdfImage(imageToPdf(await fixture(`interlaced-${kind}.png`)).pdf), b = pdfImage(imageToPdf(await fixture(`plain-${kind}.png`)).pdf);
+      eq(a.dict, b.dict, `${kind} 图像字典`);
+      assert(a.pixels.equals(b.pixels), `${kind} 像素不一致`);
+    }
+  });
+
+  await test("PNG 扫描页 → Word：页面按 pHYs 的 150 dpi，与 scan-turned.pdf 第 1 页的结果逐字节相同；EXIF 方向 6 的 JPEG 转正后同样分 15 块", async () => {
+    const ref = await pdfToDocx(await fixture("scan-turned.pdf"), { engine: "builtin", mode: "flow", pages: "1", scanBlocks: true });
+    const png = imageToPdf(await fixture("scan-page.png"));
+    assert(!png.fitted && pdfImage(png.pdf).mediaBox === "0 0 612 792", `页面：${pdfImage(png.pdf).mediaBox}`);
+    const fromPng = await pdfToDocx(png.pdf, { engine: "builtin", mode: "flow", scanBlocks: true });
+    eq(JSON.stringify(fromPng.report.scanPages), JSON.stringify({ text: [], picture: [], unread: [1], blocks: [1] }), "scanPages");
+    assert(docXml(fromPng.data) === docXml(ref.data), "与 PDF 扫描页的 document.xml 不一致");
+    const jpg = imageToPdf(await fixture("scan-page-exif.jpg"));
+    eq(jpg.orientation, 6, "EXIF 方向");
+    eq(`${jpg.width}×${jpg.height}`, "1275×1650", "转正后的尺寸");
+    const fromJpg = await pdfToDocx(jpg.pdf, { engine: "builtin", mode: "flow", scanBlocks: true });
+    eq((docXml(fromJpg.data).match(/name="pdf2word-block 1\.\d+"/g) ?? []).length, 15, "原位文本框个数");
+  });
+}
+
 await test(".pptx 上传：每张幻灯片标题 → 标题 1 并分页，项目符号与级别、加粗 / 颜色、表格、图片、备注、隐藏幻灯片都转换", async () => {
   const pptx = await fixture("slides.pptx");
   const s = await Session.create(pptx, "汇报.pptx", uploadDefaults);
