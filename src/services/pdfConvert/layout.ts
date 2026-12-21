@@ -4424,8 +4424,11 @@ export function buildDocModel(pages0: PageModel[], opts: { mode?: LayoutMode; ra
         if (!rs.length) continue;
         const sp = Math.min(...rs.map((r) => r.spacing ?? 0));
         const need = f.natural + sp * f.chars;
-        if (need > f.avail - 0.3) {
-          const v = Math.floor(((f.avail - 0.3 - f.natural) / Math.max(1, f.chars)) * 20) / 20;
+        // 余量随字数增加：Word / LibreOffice 排版时每个字的字宽都按设备单位取整，一行几十个字累计能差出半个多 pt。
+        // 固定 0.3 pt 时，Arial 粗体 50 个字的标题收紧到只差 0.6 pt 仍被 LibreOffice 折成两行（HCformer 第 10 页）
+        const margin = Math.max(0.3, 0.02 * f.chars);
+        if (need > f.avail - margin) {
+          const v = Math.floor(((f.avail - margin - f.natural) / Math.max(1, f.chars)) * 20) / 20;
           if (v > -1) for (const r of rs) r.spacing = Math.min(r.spacing ?? 0, v);
         }
       }

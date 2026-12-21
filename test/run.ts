@@ -284,6 +284,15 @@ await test("字体名解析：子集前缀、粗斜体、替代字体、GBK 编�
   eq(parseFontName("#CB#CE#CC#E5").family, "宋体", "GBK 编码字体名应解码");
 });
 
+await test("Word 字宽：不换行连字符、细空格按同宽字符计，不退回 PDF 字宽", async () => {
+  const { measureWord } = await import("../src/services/pdfConvert/fonts.js");
+  // HCformer 第 10 页的小标题：U+2011 查不到字宽时整行不做不折行收紧，Word 里折成两行
+  const t = "Comparison Between HCformer and U\u2011Shaped Structure";
+  eq(measureWord(t, "Arial", true, false, 10), measureWord(t.replace("\u2011", "-"), "Arial", true, false, 10), "U+2011 与连字符同宽");
+  eq(measureWord("a\u202fb", "Courier New", false, false, 10), measureWord("a b", "Courier New", false, false, 10), "Courier New 的窄不换行空格按空格计");
+  eq(measureWord("ab\u200b", "Times New Roman", false, false, 10), measureWord("ab", "Times New Roman", false, false, 10), "零宽空格不占宽度");
+});
+
 for (const [name, expect] of [["form.pdf", { tables: 1, columns: false }], ["columns.pdf", { tables: 0, columns: true }], ["sample.pdf", { tables: 1, columns: false }]] as const) {
   for (const mode of ["exact", "flow"] as const) {
     await test(`${name}（${mode === "exact" ? "保留原排版" : "便于改写"}）：文字 100% 保留，结构还原，可被编辑引擎打开`, async () => {
