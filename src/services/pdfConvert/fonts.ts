@@ -165,6 +165,13 @@ function loadMetrics() {
 
 const CJK = /[⺀-鿿豈-﫿＀-￯　-〿가-힯]/;
 
+/**
+ * 字宽表里没有、字形与另一个字符同宽的字符。InDesign 排的论文标题里常有不换行连字符 U+2011
+ * （"U‑Shaped"、"CNN‑Transformer"）：查不到字宽时整行退回 PDF 原字体的字宽，半窄体 Myriad 换成 Arial 后
+ * 宽出十几 pt 却不做不折行收紧，Word 里一行标题折成两行，栏底被挤下去（2026-12-21 HCformer 第 10 页）
+ */
+const SAME_WIDTH: Record<string, string> = { "\u2010": "-", "\u2011": "-", "\u2009": " ", "\u200a": " ", "\u202f": " ", "\u200b": "" };
+
 /** 有内置字宽表的 Word 字体 */
 export function hasMetrics(family: string): boolean {
   return family === "Times New Roman" || family === "Arial" || family === "Courier New";
@@ -179,9 +186,18 @@ export function measureWord(text: string, family: string, bold: boolean, italic:
   const segs = loadMetrics()[`${family}|${bold ? "b" : ""}${italic ? "i" : ""}`];
   if (!segs) return null;
   let em = 0;
-  for (const ch of text) {
-    const cp = ch.codePointAt(0)!;
+  for (let ch of text) {
     if (CJK.test(ch)) { em += 1000; continue; }
+    let cp = ch.codePointAt(0)!;
+    if (ch in SAME_WIDTH) {
+      // 表里有这个字符就用表里的（Times New Roman / Arial 有细空格，Courier New 没有）
+      const own = segs.find(([start, vals]) => cp >= start && cp < start + vals.length);
+      if (!own || own[1][cp - own[0]] < 0) {
+        ch = SAME_WIDTH[ch];
+        if (!ch) continue;
+        cp = ch.codePointAt(0)!;
+      }
+    }
     let w = -1;
     for (const [start, vals] of segs) {
       if (cp >= start && cp < start + vals.length) { w = vals[cp - start]; break; }
